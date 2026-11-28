@@ -1,211 +1,169 @@
-import { Client, GatewayIntentBits } from 'discord.js';
-import { 
-    joinVoiceChannel, 
-    createAudioPlayer, 
-    createAudioResource, 
-    StreamType,
-    AudioPlayerStatus,
-    getVoiceConnection
-} from '@discordjs/voice';
-import http from 'http';
-import { join } from 'path';
-import ffmpeg from 'ffmpeg-static';
+import asyncio
+from collections import deque
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
-// استدعاء مكتبة التشفير لضمان التوافق مع قنوات ديسكورد
-try {
-    require('libsodium-wrappers');
-} catch (e) {
-    console.log("libsodium fallback loading.");
-}
+import discord
+from discord.ext import commands
+from groq import Groq
 
-// --- 1. بوابة وهمية لـ Render ---
-http.createServer((req, res) => {
-    res.writeHead(200);
-    res.end("AI Bot is Ready.");
-}).listen(process.env.PORT || 3000);
+MODEL_ID = "llama-3.1-8b-instant"
+MAX_HISTORY_MESSAGES = 9
+AUDIO_FILE = "hey.mp3"
 
-// --- 2. الذاكرة المؤقتة (تتذكر آخر 9 رسائل لكل قناة) ---
-interface ChatMessage {
-    role: 'user' | 'assistant' | 'system';
-    content: string;
-}
+SYSTEM_PROMPT = (
+    "أنت مساعد ذكاء اصطناعي مباشر ودقيق ومحايد. "
+    "أجب بوضوح واختصار ودون أي شخصية أو ألقاب أو مجاملات. "
+    "رد بنفس لغة سؤال المستخدم."
+)
 
-const memoryStore: Record<string, ChatMessage[]> = {};
-const MAX_HISTORY = 9;
 
-function getHistory(channelId: string): ChatMessage[] {
-    if (!memoryStore[channelId]) {
-        memoryStore[channelId] = [];
-    }
-    return memoryStore[channelId];
-}
+# --- بوابة HTTP بسيطة لإبقاء الخدمة نشطة على الاستضافة ---
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"AI Bot is online.")
 
-function saveToHistory(channelId: string, role: 'user' | 'assistant', content: string) {
-    const history = getHistory(channelId);
-    history.push({ role, content });
-    if (history.length > MAX_HISTORY) {
-        history.shift();
-    }
-}
+    def log_message(self, format, *args):
+        return
 
-// --- 3. دالة الذكاء الاصطناعي المباشر (بدون شخصية) ---
-async function askAI(prompt: string, channelId: string): Promise<string> {
-    const GROQ_KEY = process.env.GROQ_API_KEY;
-    if (!GROQ_KEY) {
-        return "❌ GROQ_API_KEY غير موجود في متغيرات البيئة.";
-    }
 
-    const history = getHistory(channelId);
+def start_health_server() -> None:
+    port = int(os.environ.get("PORT", 3000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    const systemPrompt: ChatMessage = {
-        role: "system",
-        content: "أنت مساعد ذكاء اصطناعي مباشر ودقيق ومحايد. أجب بوضوح واختصار ودون أي شخصية أو ألقاب أو مجاملات أو عبارات مثل عزيزي. رد بنفس لغة سؤال المستخدم."
-    };
 
-    const messages: ChatMessage[] = [
-        systemPrompt,
-        ...history,
-        { role: "user", content: prompt }
-    ];
+# --- إعداد Groq والذاكرة المؤقتة لكل قناة ---
+def create_groq_client() -> Groq:
+    api_key = os.environ.get("GROQ_API_KEY")
+    if api_key:
+        return Groq(api_key=api_key)
+    return Groq()
 
-    try {
-        const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-            method: "POST",
-            headers: {
-                "Authorization": `Bearer ${GROQ_KEY}`,
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                model: "llama-3.3-70b-specdec",
-                messages,
-                temperature: 0.4,
-                max_completion_tokens: 2048,
-                top_p: 1,
-                stream: false
-            })
-        });
 
-        if (!response.ok) {
-            const errBody = await response.text();
-            console.error(`❌ Groq Error (${response.status}): ${errBody}`);
-            return `❌ خطأ من Groq (${response.status}): \`${errBody.substring(0, 180)}\``;
-        }
+groq_client = create_groq_client()
+channel_memories: dict[int, deque] = {}
 
-        const data: any = await response.json();
-        const reply: string = data?.choices?.[0]?.message?.content?.trim() || "";
 
-        if (!reply) {
-            return "❌ لم يتم استلام نص من النموذج.";
-        }
+def get_channel_memory(channel_id: int) -> deque:
+    if channel_id not in channel_memories:
+        channel_memories[channel_id] = deque(maxlen=MAX_HISTORY_MESSAGES)
+    return channel_memories[channel_id]
 
-        saveToHistory(channelId, "user", prompt);
-        saveToHistory(channelId, "assistant", reply);
 
-        return reply;
-    } catch (error: any) {
-        console.error("❌ Connection Error:", error);
-        return `❌ خطأ في الاتصال: \`${error?.message || error}\``;
-    }
-}
+def ask_ai(prompt: str, channel_id: int) -> str:
+    memory = get_channel_memory(channel_id)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages.extend(list(memory))
+    messages.append({"role": "user", "content": prompt})
 
-// --- 4. تشغيل الصوت في الروم الصوتية ---
-function playGreetingSound(connection: any) {
-    try {
-        const player = createAudioPlayer();
-        const audioPath = join(__dirname, '..', 'hey.mp3');
-        console.log(`📡 [Sound] تشغيل الملف: ${audioPath}`);
+    completion = groq_client.chat.completions.create(
+        model=MODEL_ID,
+        messages=messages,
+    )
 
-        const resource = createAudioResource(audioPath, {
-            inputType: StreamType.Arbitrary,
-            inlineVolume: true
-        });
+    reply = (completion.choices[0].message.content or "").strip()
+    if not reply:
+        return "لم يتم استلام نص من النموذج."
 
-        if (resource.volume) {
-            resource.volume.setVolume(1.0);
-        }
+    memory.append({"role": "user", "content": prompt})
+    memory.append({"role": "assistant", "content": reply})
+    return reply
 
-        connection.subscribe(player);
-        connection.setSpeaking(true);
-        player.play(resource);
 
-        player.on(AudioPlayerStatus.Playing, () => {
-            console.log("✅ [Sound] بدأ تشغيل الصوت.");
-        });
+# --- إعداد بوت ديسكورد ---
+intents = discord.Intents.default()
+intents.message_content = True
+intents.voice_states = True
 
-        player.on(AudioPlayerStatus.Idle, () => {
-            connection.setSpeaking(false);
-        });
+bot = commands.Bot(command_prefix="!", intents=intents)
 
-        player.on('error', (error) => {
-            connection.setSpeaking(false);
-            console.error("❌ [Sound] خطأ المشغل:", error.message);
-        });
-    } catch (error) {
-        console.error("❌ [Sound] فشل إنشاء مصدر الصوت:", error);
-    }
-}
 
-// --- 5. إعدادات بوت ديسكورد ---
-const client = new Client({
-    intents: [
-        GatewayIntentBits.Guilds,
-        GatewayIntentBits.GuildMessages,
-        GatewayIntentBits.MessageContent,
-        GatewayIntentBits.GuildVoiceStates
-    ]
-});
+def play_greeting(voice_client: discord.VoiceClient) -> None:
+    if not voice_client or not voice_client.is_connected():
+        return
+    if voice_client.is_playing():
+        return
+    if not os.path.exists(AUDIO_FILE):
+        print(f"ملف الصوت غير موجود: {AUDIO_FILE}")
+        return
 
-client.on('voiceStateUpdate', (oldState, newState) => {
-    if (newState.member?.user.bot) return;
+    source = discord.FFmpegPCMAudio(AUDIO_FILE)
+    voice_client.play(source)
 
-    if (oldState.channelId !== newState.channelId && newState.channelId !== null) {
-        const connection = getVoiceConnection(newState.guild.id);
-        if (connection && connection.joinConfig.channelId === newState.channelId) {
-            console.log(`👤 ${newState.member?.user.tag} دخل الروم.`);
-            setTimeout(() => {
-                playGreetingSound(connection);
-            }, 3500);
-        }
-    }
-});
 
-client.on('messageCreate', async (message) => {
-    if (message.author.bot) return;
+@bot.event
+async def on_ready():
+    print(f"Bot is online as {bot.user}")
 
-    const isMentioned = message.mentions.users.has(client.user!.id);
-    if (!isMentioned || message.mentions.everyone) return;
 
-    const prompt = message.content.replace(new RegExp(`<@!?${client.user!.id}>`, 'g'), '').trim();
+@bot.event
+async def on_voice_state_update(
+    member: discord.Member,
+    before: discord.VoiceState,
+    after: discord.VoiceState,
+):
+    if member.bot:
+        return
 
-    if (['join', '/join', 'انضم', 'ادخل'].includes(prompt.toLowerCase())) {
-        if (message.member?.voice.channel) {
-            const connection = joinVoiceChannel({
-                channelId: message.member.voice.channel.id,
-                guildId: message.guildId!,
-                adapterCreator: message.guild!.voiceAdapterCreator,
-                selfDeaf: false,
-                selfMute: false
-            });
+    if before.channel != after.channel and after.channel is not None:
+        voice_client = discord.utils.get(bot.voice_clients, guild=member.guild)
+        if voice_client and voice_client.channel == after.channel:
+            await asyncio.sleep(3.5)
+            play_greeting(voice_client)
 
-            setTimeout(() => {
-                playGreetingSound(connection);
-            }, 3000);
 
-            return message.reply("تم الدخول إلى القناة الصوتية.");
-        } else {
-            return message.reply("يجب أن تكون في قناة صوتية أولاً.");
-        }
-    }
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot or not bot.user:
+        return
 
-    if (!prompt) return;
+    if bot.user not in message.mentions or message.mention_everyone:
+        return
 
-    await message.channel.sendTyping();
-    const answer = await askAI(prompt, message.channel.id);
-    await message.reply(answer);
-});
+    prompt = (
+        message.content.replace(f"<@{bot.user.id}>", "")
+        .replace(f"<@!{bot.user.id}>", "")
+        .strip()
+    )
 
-client.once('clientReady', () => {
-    console.log("✅ Bot is online.");
-});
+    if prompt.lower() in {"join", "/join", "انضم", "ادخل"}:
+        if not message.author.voice or not message.author.voice.channel:
+            await message.reply("يجب أن تكون في قناة صوتية أولاً.")
+            return
 
-client.login(process.env.DISCORD_TOKEN);
+        target_channel = message.author.voice.channel
+        voice_client = discord.utils.get(bot.voice_clients, guild=message.guild)
+
+        if voice_client:
+            await voice_client.move_to(target_channel)
+        else:
+            voice_client = await target_channel.connect()
+
+        await message.reply("تم الدخول إلى القناة الصوتية.")
+        await asyncio.sleep(3.0)
+        play_greeting(voice_client)
+        return
+
+    if not prompt:
+        return
+
+    async with message.channel.typing():
+        try:
+            answer = await asyncio.to_thread(ask_ai, prompt, message.channel.id)
+        except Exception as exc:
+            answer = f"خطأ أثناء الاتصال بالخدمة: {exc}"
+
+    await message.reply(answer)
+
+
+if __name__ == "__main__":
+    start_health_server()
+    token = os.environ.get("DISCORD_TOKEN")
+    if not token:
+        raise RuntimeError("DISCORD_TOKEN غير مضبوط في متغيرات البيئة.")
+    bot.run(token)
