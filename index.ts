@@ -18,6 +18,7 @@ import {
     EndBehaviorType
 } from '@discordjs/voice';
 import { EdgeTTS } from 'node-edge-tts';
+import prism from 'prism-media';
 import Groq from 'groq-sdk';
 import http from 'http';
 import { existsSync, unlinkSync, createWriteStream, createReadStream } from 'fs';
@@ -237,7 +238,7 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
     const receiver = connection.receiver;
 
     receiver.speaking.on('start', (userId) => {
-        console.log(`Started receiving voice from user ${userId}`);
+        console.log(`Speaking start detected for user: ${userId}`);
 
         const opusStream = receiver.subscribe(userId, {
             end: {
@@ -246,13 +247,24 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
             }
         });
 
-        const rawOpusPath = join(tmpdir(), `in-${userId}-${Date.now()}.opus`);
-        const writeStream = createWriteStream(rawOpusPath);
+        const oggStream = new prism.opus.OggLogicalBitstream({
+            opusHead: new prism.opus.OpusHead({
+                channelCount: 2,
+                sampleRate: 48000,
+                preSkip: 0
+            }),
+            pageSizeControl: {
+                maxPackets: 10
+            }
+        });
 
-        pipeline(opusStream, writeStream)
+        const oggFilePath = join(tmpdir(), `in-${userId}-${Date.now()}.ogg`);
+        const writeStream = createWriteStream(oggFilePath);
+
+        pipeline(opusStream, oggStream, writeStream)
             .then(async () => {
                 try {
-                    const spokenText = await transcribeAudioFile(rawOpusPath);
+                    const spokenText = await transcribeAudioFile(oggFilePath);
                     console.log('Transcribed speech:', spokenText);
                     if (!spokenText) return;
 
@@ -261,22 +273,23 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
                     if (channel && channel.isTextBased() && 'send' in channel) {
                         await channel.send(`**صوت:** ${spokenText}\n${aiReply}`);
                     }
+
                     await speakInVoiceChannel(connection.joinConfig.guildId, aiReply);
                 } catch (err: any) {
                     console.error('Voice conversation pipeline error:', err?.message || err);
                 } finally {
-                    if (existsSync(rawOpusPath)) {
+                    if (existsSync(oggFilePath)) {
                         try {
-                            unlinkSync(rawOpusPath);
+                            unlinkSync(oggFilePath);
                         } catch {}
                     }
                 }
             })
             .catch((err) => {
-                console.error('Opus stream pipeline error:', err?.message || err);
-                if (existsSync(rawOpusPath)) {
+                console.error('OGG stream pipeline error:', err?.message || err);
+                if (existsSync(oggFilePath)) {
                     try {
-                        unlinkSync(rawOpusPath);
+                        unlinkSync(oggFilePath);
                     } catch {}
                 }
             });
@@ -297,13 +310,15 @@ async function joinUserVoiceChannel(
         selfMute: false
     });
 
-    setTimeout(() => {
-        playAudioFile(connection, AUDIO_FILE, false);
-    }, 1500);
+    if (existsSync(AUDIO_FILE)) {
+        setTimeout(() => {
+            playAudioFile(connection, AUDIO_FILE, false);
+        }, 1500);
+    }
 
     setTimeout(() => {
         attachVoiceListener(connection, textChannelId);
-    }, 4500);
+    }, 3000);
 
     return connection;
 }
@@ -336,7 +351,7 @@ client.on('voiceStateUpdate', (oldState, newState) => {
 
     if (oldState.channelId !== newState.channelId && newState.channelId !== null) {
         const connection = getVoiceConnection(newState.guild.id);
-        if (connection && connection.joinConfig.channelId === newState.channelId) {
+        if (connection && connection.joinConfig.channelId === newState.channelId && existsSync(AUDIO_FILE)) {
             setTimeout(() => {
                 playAudioFile(connection, AUDIO_FILE, false);
             }, 3500);
@@ -354,77 +369,4 @@ client.on('interactionCreate', async (interaction) => {
             return;
         }
 
-        const member = await chatInteraction.guild.members.fetch(chatInteraction.user.id);
-        const voiceChannel = member.voice.channel;
-
-        if (!voiceChannel) {
-            await chatInteraction.reply({ content: 'يجب أن تكون في قناة صوتية أولاً.', ephemeral: true });
-            return;
-        }
-
-        await joinUserVoiceChannel(
-            chatInteraction.guild.id,
-            voiceChannel,
-            chatInteraction.guild.voiceAdapterCreator,
-            chatInteraction.channelId
-        );
-        await chatInteraction.reply('تم الدخول إلى القناة الصوتية.');
-    }
-});
-
-client.on('messageCreate', async (message) => {
-    if (message.author.bot || !client.user) return;
-    if (!message.mentions.users.has(client.user.id) || message.mentions.everyone) return;
-
-    const prompt = message.content
-        .replace(new RegExp(`<@!?${client.user.id}>`, 'g'), '')
-        .trim();
-
-    if (['join', '/join', 'انضم', 'ادخل'].includes(prompt.toLowerCase())) {
-        const voiceChannel: VoiceBasedChannel | null | undefined = message.member?.voice.channel;
-        if (!voiceChannel || !message.guild) {
-            await message.reply('يجب أن تكون في قناة صوتية أولاً.');
-            return;
-        }
-
-        await joinUserVoiceChannel(
-            message.guild.id,
-            voiceChannel,
-            message.guild.voiceAdapterCreator,
-            message.channel.id
-        );
-        await message.reply('تم الدخول إلى القناة الصوتية.');
-        return;
-    }
-
-    if (!prompt) return;
-
-    await message.channel.sendTyping();
-    try {
-        const answer = await askAI(prompt, message.channel.id);
-        await message.reply(answer);
-        await speakInVoiceChannel(message.guildId || '', answer);
-    } catch (err: any) {
-        console.error('Groq error:', err);
-        await message.reply(`خطأ في الاتصال بالخدمة: ${err?.message || err}`);
-    }
-});
-
-client.once('clientReady', async () => {
-    console.log(`Bot is online as ${client.user?.tag} using model ${MODEL_ID}`);
-    const token = process.env.DISCORD_TOKEN;
-    const clientId = process.env.CLIENT_ID;
-    if (token && clientId) {
-        try {
-            await registerSlashCommands(token, clientId);
-        } catch (err) {
-            console.error('Failed to register slash commands:', err);
-        }
-    }
-});
-
-if (!process.env.DISCORD_TOKEN) {
-    throw new Error('DISCORD_TOKEN غير مضبوط في متغيرات البيئة.');
-}
-
-client.login(process.env.DISCORD_TOKEN);
+        const member = await chatInteraction.guild.members.fetch(chatInteraction.user.
