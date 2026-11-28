@@ -20,7 +20,7 @@ try {
     console.log('libsodium fallback loading.');
 }
 
-const MODEL_ID = 'llama-3.1-8b-instant';
+const MODEL_ID = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
 const MAX_HISTORY_MESSAGES = 9;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
