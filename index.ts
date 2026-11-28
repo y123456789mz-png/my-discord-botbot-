@@ -18,12 +18,12 @@ import {
     EndBehaviorType
 } from '@discordjs/voice';
 import { EdgeTTS } from 'node-edge-tts';
-import * as prism from 'prism-media';
 import Groq from 'groq-sdk';
 import http from 'http';
 import { existsSync, unlinkSync, createWriteStream, createReadStream } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { Writable } from 'stream';
 import { pipeline } from 'stream/promises';
 import 'dotenv/config';
 
@@ -233,8 +233,75 @@ async function speakInVoiceChannel(guildId: string, text: string): Promise<boole
     return true;
 }
 
-// --- 5. الاستماع لصوت المستخدم في الروم الصوتية ---
-function createOpusHeadBuffer(channels = 2, sampleRate = 48000, preSkip = 0): Buffer {
+// --- 5. تغليف حزم Opus الخام داخل حاوية OGG بدون مكتبات إضافية ---
+const CRC_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+        let r = i << 24;
+        for (let j = 0; j < 8; j++) {
+            r = (r & 0x80000000) ? ((r << 1) ^ 0x04c11db7) : (r << 1);
+        }
+        table[i] = r >>> 0;
+    }
+    return table;
+})();
+
+function computeOggCrc(buffer: Buffer): number {
+    let crc = 0;
+    for (let i = 0; i < buffer.length; i++) {
+        crc = ((crc << 8) ^ CRC_TABLE[((crc >>> 24) ^ buffer[i]) & 0xff]) >>> 0;
+    }
+    return crc >>> 0;
+}
+
+function buildOggPage(
+    packets: Buffer[],
+    serialNumber: number,
+    pageSequence: number,
+    granulePos: bigint,
+    headerType: number
+): Buffer {
+    const lacing: number[] = [];
+    let payloadSize = 0;
+
+    for (const pkt of packets) {
+        payloadSize += pkt.length;
+        let rem = pkt.length;
+        while (rem >= 255) {
+            lacing.push(255);
+            rem -= 255;
+        }
+        lacing.push(rem);
+    }
+
+    const headerLen = 27 + lacing.length;
+    const page = Buffer.alloc(headerLen + payloadSize);
+
+    page.write('OggS', 0, 'ascii');
+    page.writeUInt8(0, 4); // version
+    page.writeUInt8(headerType, 5); // BOS = 2, EOS = 4, normal = 0
+    page.writeBigInt64LE(granulePos, 6);
+    page.writeUInt32LE(serialNumber >>> 0, 14);
+    page.writeUInt32LE(pageSequence >>> 0, 18);
+    page.writeUInt32LE(0, 22); // CRC placeholder
+    page.writeUInt8(lacing.length, 26);
+
+    for (let i = 0; i < lacing.length; i++) {
+        page.writeUInt8(lacing[i], 27 + i);
+    }
+
+    let offset = headerLen;
+    for (const pkt of packets) {
+        pkt.copy(page, offset);
+        offset += pkt.length;
+    }
+
+    const crc = computeOggCrc(page);
+    page.writeUInt32LE(crc, 22);
+    return page;
+}
+
+function createOpusHeadPacket(channels = 2, sampleRate = 48000, preSkip = 0): Buffer {
     const buf = Buffer.alloc(19);
     buf.write('OpusHead', 0, 'ascii');
     buf.writeUInt8(1, 8);
@@ -246,6 +313,80 @@ function createOpusHeadBuffer(channels = 2, sampleRate = 48000, preSkip = 0): Bu
     return buf;
 }
 
+function createOpusTagsPacket(vendor = 'discord-bot'): Buffer {
+    const vendorBuf = Buffer.from(vendor, 'utf8');
+    const buf = Buffer.alloc(8 + 4 + vendorBuf.length + 4);
+    buf.write('OpusTags', 0, 'ascii');
+    buf.writeUInt32LE(vendorBuf.length, 8);
+    vendorBuf.copy(buf, 12);
+    buf.writeUInt32LE(0, 12 + vendorBuf.length); // 0 user comments
+    return buf;
+}
+
+function createOggOpusMuxerStream(targetWriteStream: Writable): Writable {
+    const serialNumber = Math.floor(Math.random() * 0xffffffff) >>> 0;
+    let pageSeq = 0;
+    let granulePos = 0n;
+    let pendingPackets: Buffer[] = [];
+    let initialized = false;
+
+    const ensureHeaders = () => {
+        if (initialized) return;
+        initialized = true;
+        const bosPage = buildOggPage([createOpusHeadPacket(2, 48000, 0)], serialNumber, pageSeq++, 0n, 0x02);
+        const tagsPage = buildOggPage([createOpusTagsPacket()], serialNumber, pageSeq++, 0n, 0x00);
+        targetWriteStream.write(bosPage);
+        targetWriteStream.write(tagsPage);
+    };
+
+    const flushPackets = (isEnd = false) => {
+        if (!initialized) ensureHeaders();
+        if (pendingPackets.length > 0) {
+            const page = buildOggPage(
+                pendingPackets,
+                serialNumber,
+                pageSeq++,
+                granulePos,
+                isEnd ? 0x04 : 0x00
+            );
+            targetWriteStream.write(page);
+            pendingPackets = [];
+        } else if (isEnd) {
+            const eosPage = buildOggPage([], serialNumber, pageSeq++, granulePos, 0x04);
+            targetWriteStream.write(eosPage);
+        }
+    };
+
+    return new Writable({
+        write(chunk: Buffer, _encoding, callback) {
+            try {
+                ensureHeaders();
+                if (chunk && chunk.length > 0) {
+                    // كل حزمة Opus من ديسكورد غالباً تمثل 20ms أي 960 عينة عند 48kHz
+                    granulePos += 960n;
+                    pendingPackets.push(Buffer.from(chunk));
+                    if (pendingPackets.length >= 10) {
+                        flushPackets(false);
+                    }
+                }
+                callback();
+            } catch (err: any) {
+                callback(err);
+            }
+        },
+        final(callback) {
+            try {
+                flushPackets(true);
+                targetWriteStream.end();
+                callback();
+            } catch (err: any) {
+                callback(err);
+            }
+        }
+    });
+}
+
+// --- 6. الاستماع لصوت المستخدم في الروم الصوتية ---
 function attachVoiceListener(connection: VoiceConnection, textChannelId: string): void {
     const receiver = connection.receiver;
 
@@ -259,18 +400,18 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
             }
         });
 
-        const oggStream = new prism.opus.OggLogicalBitstream({
-            opusHead: createOpusHeadBuffer(2, 48000, 0),
-            pageSizeControl: {
-                maxPackets: 10
-            }
-        });
-
         const oggFilePath = join(tmpdir(), `in-${userId}-${Date.now()}.ogg`);
-        const writeStream = createWriteStream(oggFilePath);
+        const fileWriteStream = createWriteStream(oggFilePath);
+        const muxerStream = createOggOpusMuxerStream(fileWriteStream);
 
-        pipeline(opusStream, oggStream, writeStream)
+        pipeline(opusStream, muxerStream)
             .then(async () => {
+                await new Promise<void>((resolve, reject) => {
+                    if (fileWriteStream.writableFinished) return resolve();
+                    fileWriteStream.once('finish', resolve);
+                    fileWriteStream.once('error', reject);
+                });
+
                 try {
                     const spokenText = await transcribeAudioFile(oggFilePath);
                     console.log('Transcribed speech:', spokenText);
@@ -331,7 +472,7 @@ async function joinUserVoiceChannel(
     return connection;
 }
 
-// --- 6. تسجيل أوامر Slash وتشغيل البوت ---
+// --- 7. تسجيل أوامر Slash وتشغيل البوت ---
 async function registerSlashCommands(token: string, clientId: string): Promise<void> {
     const commands = [
         new SlashCommandBuilder()
