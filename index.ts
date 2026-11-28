@@ -1,4 +1,12 @@
-import { Client, GatewayIntentBits, VoiceBasedChannel } from 'discord.js';
+import {
+    Client,
+    GatewayIntentBits,
+    VoiceBasedChannel,
+    SlashCommandBuilder,
+    REST,
+    Routes,
+    ChatInputCommandInteraction
+} from 'discord.js';
 import {
     joinVoiceChannel,
     createAudioPlayer,
@@ -6,12 +14,16 @@ import {
     StreamType,
     AudioPlayerStatus,
     getVoiceConnection,
-    VoiceConnection
+    VoiceConnection,
+    EndBehaviorType
 } from '@discordjs/voice';
+import { EdgeTTS } from 'node-edge-tts';
 import Groq from 'groq-sdk';
 import http from 'http';
-import { existsSync } from 'fs';
+import { existsSync, unlinkSync, createWriteStream } from 'fs';
 import { join } from 'path';
+import { tmpdir } from 'os';
+import { pipeline } from 'stream/promises';
 import 'dotenv/config';
 
 try {
@@ -21,6 +33,7 @@ try {
 }
 
 const MODEL_ID = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
+const STT_MODEL_ID = 'whisper-large-v3-turbo';
 const MAX_HISTORY_MESSAGES = 9;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
@@ -113,16 +126,47 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
     return reply;
 }
 
-// --- 3. تشغيل الصوت في القناة الصوتية ---
-function playGreetingSound(connection: VoiceConnection): void {
+// --- 3. تحويل الصوت إلى نص عبر Whisper على Groq ---
+async function transcribeAudioFile(filePath: string): Promise<string> {
+    const transcription = await groq.audio.transcriptions.create({
+        file: require('fs').createReadStream(filePath),
+        model: STT_MODEL_ID,
+        temperature: 0.0
+    });
+    return (transcription?.text || '').trim();
+}
+
+// --- 4. تحويل النص إلى صوت مجاني عبر Edge TTS وتشغيله ---
+function detectArabic(text: string): boolean {
+    return /[\u0600-\u06FF]/.test(text);
+}
+
+async function synthesizeSpeechFile(text: string): Promise<string | null> {
+    const cleanText = text.replace(/[*_`#>-]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!cleanText) return null;
+
+    const voice = detectArabic(cleanText) ? 'ar-SA-HamedNeural' : 'en-US-GuyNeural';
+    const outPath = join(tmpdir(), `tts-${Date.now()}-${Math.random().toString(36).slice(2)}.mp3`);
+
+    const tts = new EdgeTTS({
+        voice,
+        lang: detectArabic(cleanText) ? 'ar-SA' : 'en-US',
+        outputFormat: 'audio-24khz-48kbitrate-mono-mp3'
+    });
+
+    await tts.ttsPromise(cleanText, outPath);
+    return existsSync(outPath) ? outPath : null;
+}
+
+function playAudioFile(connection: VoiceConnection, filePath: string, deleteAfter = false): void {
     try {
-        if (!existsSync(AUDIO_FILE)) {
-            console.error(`ملف الصوت غير موجود: ${AUDIO_FILE}`);
+        if (!existsSync(filePath)) {
+            console.error(`ملف الصوت غير موجود: ${filePath}`);
             return;
         }
 
         const player = createAudioPlayer();
-        const resource = createAudioResource(AUDIO_FILE, {
+        const resource = createAudioResource(filePath, {
             inputType: StreamType.Arbitrary,
             inlineVolume: true
         });
@@ -135,12 +179,18 @@ function playGreetingSound(connection: VoiceConnection): void {
         connection.setSpeaking(true);
         player.play(resource);
 
-        player.on(AudioPlayerStatus.Idle, () => {
+        const cleanup = () => {
             connection.setSpeaking(false);
-        });
+            if (deleteAfter && existsSync(filePath)) {
+                try {
+                    unlinkSync(filePath);
+                } catch {}
+            }
+        };
 
+        player.on(AudioPlayerStatus.Idle, cleanup);
         player.on('error', (err) => {
-            connection.setSpeaking(false);
+            cleanup();
             console.error('خطأ في مشغل الصوت:', err.message);
         });
     } catch (err) {
@@ -148,7 +198,101 @@ function playGreetingSound(connection: VoiceConnection): void {
     }
 }
 
-// --- 4. إعداد بوت ديسكورد ---
+async function speakInVoiceChannel(guildId: string, text: string): Promise<boolean> {
+    const connection = getVoiceConnection(guildId);
+    if (!connection) return false;
+
+    const ttsFile = await synthesizeSpeechFile(text);
+    if (!ttsFile) return false;
+
+    playAudioFile(connection, ttsFile, true);
+    return true;
+}
+
+// --- 5. الاستماع لصوت المستخدم في الروم الصوتية ---
+function attachVoiceListener(connection: VoiceConnection, textChannelId: string): void {
+    const receiver = connection.receiver;
+
+    receiver.speaking.on('start', (userId) => {
+        const opusStream = receiver.subscribe(userId, {
+            end: {
+                behavior: EndBehaviorType.AfterSilence,
+                duration: 1200
+            }
+        });
+
+        const rawOpusPath = join(tmpdir(), `in-${userId}-${Date.now()}.opus`);
+        const writeStream = createWriteStream(rawOpusPath);
+
+        pipeline(opusStream, writeStream)
+            .then(async () => {
+                try {
+                    const spokenText = await transcribeAudioFile(rawOpusPath);
+                    if (!spokenText) return;
+
+                    const aiReply = await askAI(spokenText, textChannelId);
+                    const channel = await client.channels.fetch(textChannelId).catch(() => null);
+                    if (channel && channel.isTextBased() && 'send' in channel) {
+                        await channel.send(`**صوت:** ${spokenText}\n${aiReply}`);
+                    }
+                    await speakInVoiceChannel(connection.joinConfig.guildId, aiReply);
+                } catch (err) {
+                    console.error('Voice conversation pipeline error:', err);
+                } finally {
+                    if (existsSync(rawOpusPath)) {
+                        try {
+                            unlinkSync(rawOpusPath);
+                        } catch {}
+                    }
+                }
+            })
+            .catch(() => {
+                if (existsSync(rawOpusPath)) {
+                    try {
+                        unlinkSync(rawOpusPath);
+                    } catch {}
+                }
+            });
+    });
+}
+
+async function joinUserVoiceChannel(
+    guildId: string,
+    voiceChannel: VoiceBasedChannel,
+    voiceAdapterCreator: any,
+    textChannelId: string
+): Promise<VoiceConnection> {
+    const connection = joinVoiceChannel({
+        channelId: voiceChannel.id,
+        guildId,
+        adapterCreator: voiceAdapterCreator,
+        selfDeaf: false,
+        selfMute: false
+    });
+
+    attachVoiceListener(connection, textChannelId);
+
+    setTimeout(() => {
+        playAudioFile(connection, AUDIO_FILE, false);
+    }, 3000);
+
+    return connection;
+}
+
+// --- 6. تسجيل أوامر Slash وتشغيل البوت ---
+async function registerSlashCommands(token: string, clientId: string): Promise<void> {
+    const commands = [
+        new SlashCommandBuilder()
+            .setName('join')
+            .setDescription('الانضمام إلى القناة الصوتية الحالية')
+            .toJSON()
+    ];
+
+    const rest = new REST({ version: '10' }).setToken(token);
+    await rest.put(Routes.applicationCommands(clientId), { body: commands });
+    console.log('Slash command /join registered.');
+}
+
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
@@ -165,9 +309,37 @@ client.on('voiceStateUpdate', (oldState, newState) => {
         const connection = getVoiceConnection(newState.guild.id);
         if (connection && connection.joinConfig.channelId === newState.channelId) {
             setTimeout(() => {
-                playGreetingSound(connection);
+                playAudioFile(connection, AUDIO_FILE, false);
             }, 3500);
         }
+    }
+});
+
+client.on('interactionCreate', async (interaction) => {
+    if (!interaction.isChatInputCommand()) return;
+    const chatInteraction = interaction as ChatInputCommandInteraction;
+
+    if (chatInteraction.commandName === 'join') {
+        if (!chatInteraction.guild) {
+            await chatInteraction.reply({ content: 'هذا الأمر يعمل داخل السيرفرات فقط.', ephemeral: true });
+            return;
+        }
+
+        const member = await chatInteraction.guild.members.fetch(chatInteraction.user.id);
+        const voiceChannel = member.voice.channel;
+
+        if (!voiceChannel) {
+            await chatInteraction.reply({ content: 'يجب أن تكون في قناة صوتية أولاً.', ephemeral: true });
+            return;
+        }
+
+        await joinUserVoiceChannel(
+            chatInteraction.guild.id,
+            voiceChannel,
+            chatInteraction.guild.voiceAdapterCreator,
+            chatInteraction.channelId
+        );
+        await chatInteraction.reply('تم الدخول إلى القناة الصوتية.');
     }
 });
 
@@ -186,18 +358,13 @@ client.on('messageCreate', async (message) => {
             return;
         }
 
-        const connection = joinVoiceChannel({
-            channelId: voiceChannel.id,
-            guildId: message.guild.id,
-            adapterCreator: message.guild.voiceAdapterCreator,
-            selfDeaf: false,
-            selfMute: false
-        });
-
+        await joinUserVoiceChannel(
+            message.guild.id,
+            voiceChannel,
+            message.guild.voiceAdapterCreator,
+            message.channel.id
+        );
         await message.reply('تم الدخول إلى القناة الصوتية.');
-        setTimeout(() => {
-            playGreetingSound(connection);
-        }, 3000);
         return;
     }
 
@@ -207,14 +374,24 @@ client.on('messageCreate', async (message) => {
     try {
         const answer = await askAI(prompt, message.channel.id);
         await message.reply(answer);
+        await speakInVoiceChannel(message.guildId || '', answer);
     } catch (err: any) {
         console.error('Groq error:', err);
         await message.reply(`خطأ في الاتصال بالخدمة: ${err?.message || err}`);
     }
 });
 
-client.once('clientReady', () => {
+client.once('clientReady', async () => {
     console.log(`Bot is online as ${client.user?.tag} using model ${MODEL_ID}`);
+    const token = process.env.DISCORD_TOKEN;
+    const clientId = process.env.CLIENT_ID;
+    if (token && clientId) {
+        try {
+            await registerSlashCommands(token, clientId);
+        } catch (err) {
+            console.error('Failed to register slash commands:', err);
+        }
+    }
 });
 
 if (!process.env.DISCORD_TOKEN) {
