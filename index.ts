@@ -20,7 +20,7 @@ import {
 import { EdgeTTS } from 'node-edge-tts';
 import Groq from 'groq-sdk';
 import http from 'http';
-import { existsSync, unlinkSync, createWriteStream, createReadStream } from 'fs';
+import { existsSync, unlinkSync, statSync, createWriteStream, createReadStream } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { Writable } from 'stream';
@@ -33,14 +33,27 @@ try {
     console.log('libsodium fallback loading.');
 }
 
+process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled Rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+    console.error('Uncaught Exception:', err);
+});
+
 const MODEL_ID = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 const STT_MODEL_ID = 'whisper-large-v3-turbo';
 const MAX_HISTORY_MESSAGES = 9;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
+// --- إعدادات وضع الطقطقة والوناسة ---
+const MIN_AUDIO_BYTES = 4500;
+const SILENCE_DURATION_MS = 1300;
+const WAKE_WORD = '';
+
 const SYSTEM_PROMPT =
-    'أنت مساعد ذكاء اصطناعي مباشر ودقيق ومحايد. ' +
-    'أجب بوضوح واختصار ودون أي شخصية أو ألقاب أو مجاملات. ' +
+    'أنت مساعد ذكاء اصطناعي خفيف الظل ومباشر في روم صوتي ديسكورد. ' +
+    'أجب بجملة أو جملتين قصيرتين ومباشرتين دون مقدمات طويلة أو رسميات مملة. ' +
     'رد بنفس لغة سؤال المستخدم، وإذا كان الكلام كلمة عربية مكتوبة بحروف لاتينية مثل Marhaban فتعامل معها كتحية عربية ورد بالعربية.';
 
 // --- 1. بوابة HTTP لـ Render ---
@@ -106,9 +119,9 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
         model: MODEL_ID,
         messages,
         temperature: 1,
-        max_completion_tokens: 2048,
+        max_completion_tokens: 512,
         top_p: 1,
-        reasoning_effort: 'medium',
+        reasoning_effort: 'low',
         stream: true,
         stop: null
     });
@@ -136,6 +149,25 @@ async function transcribeAudioFile(filePath: string): Promise<string> {
         temperature: 0.0
     });
     return (transcription?.text || '').trim();
+}
+
+function extractPromptIfTriggered(spokenText: string): string | null {
+    const normalized = spokenText.replace(/\s+/g, ' ').trim();
+    if (normalized.length < 2) return null;
+
+    if (!/[\u0600-\u06FFa-zA-Z]/.test(normalized)) return null;
+
+    if (!WAKE_WORD) {
+        return normalized;
+    }
+
+    const wakeRegex = new RegExp(`^(?:يا\\s+)?${WAKE_WORD}[\\s،,.:!-]*`, 'i');
+    if (!wakeRegex.test(normalized)) {
+        return null;
+    }
+
+    const afterWake = normalized.replace(wakeRegex, '').trim();
+    return afterWake.length > 0 ? afterWake : 'أهلاً';
 }
 
 // --- 4. تحويل النص إلى صوت مجاني عبر Edge TTS وتشغيله ---
@@ -387,18 +419,25 @@ function createOggOpusMuxerStream(targetWriteStream: Writable): Writable {
 }
 
 // --- 6. الاستماع لصوت المستخدم في الروم الصوتية والرد صوتياً فقط ---
+const activeUserCapture = new Set<string>();
+
 function attachVoiceListener(connection: VoiceConnection, textChannelId: string): void {
     const receiver = connection.receiver;
 
     receiver.speaking.on('start', (userId) => {
+        if (activeUserCapture.has(userId)) {
+            return;
+        }
+        activeUserCapture.add(userId);
         console.log(`Speaking start detected for user: ${userId}`);
 
         const opusStream = receiver.subscribe(userId, {
             end: {
                 behavior: EndBehaviorType.AfterSilence,
-                duration: 1200
+                duration: SILENCE_DURATION_MS
             }
         });
+        opusStream.setMaxListeners(20);
 
         const oggFilePath = join(tmpdir(), `in-${userId}-${Date.now()}.ogg`);
         const fileWriteStream = createWriteStream(oggFilePath);
@@ -413,15 +452,26 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
                 });
 
                 try {
+                    const fileSize = existsSync(oggFilePath) ? statSync(oggFilePath).size : 0;
+                    if (fileSize < MIN_AUDIO_BYTES) {
+                        console.log(`Ignored short/noisy audio clip (${fileSize} bytes).`);
+                        return;
+                    }
+
                     const spokenText = await transcribeAudioFile(oggFilePath);
                     console.log('Transcribed speech:', spokenText);
-                    if (!spokenText) return;
 
-                    const aiReply = await askAI(spokenText, textChannelId);
+                    const prompt = extractPromptIfTriggered(spokenText);
+                    if (!prompt) {
+                        return;
+                    }
+
+                    const aiReply = await askAI(prompt, textChannelId);
                     await speakInVoiceChannel(connection.joinConfig.guildId, aiReply);
                 } catch (err: any) {
                     console.error('Voice conversation pipeline error:', err?.message || err);
                 } finally {
+                    activeUserCapture.delete(userId);
                     if (existsSync(oggFilePath)) {
                         try {
                             unlinkSync(oggFilePath);
@@ -430,6 +480,7 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
                 }
             })
             .catch((err) => {
+                activeUserCapture.delete(userId);
                 console.error('OGG stream pipeline error:', err?.message || err);
                 if (existsSync(oggFilePath)) {
                     try {
