@@ -18,7 +18,7 @@ import {
     EndBehaviorType
 } from '@discordjs/voice';
 import { EdgeTTS } from 'node-edge-tts';
-import prism from 'prism-media';
+import * as prism from 'prism-media';
 import Groq from 'groq-sdk';
 import http from 'http';
 import { existsSync, unlinkSync, createWriteStream, createReadStream } from 'fs';
@@ -369,4 +369,77 @@ client.on('interactionCreate', async (interaction) => {
             return;
         }
 
-        const member = await chatInteraction.guild.members.fetch(chatInteraction.user.
+        const member = await chatInteraction.guild.members.fetch(chatInteraction.user.id);
+        const voiceChannel = member.voice.channel;
+
+        if (!voiceChannel) {
+            await chatInteraction.reply({ content: 'يجب أن تكون في قناة صوتية أولاً.', ephemeral: true });
+            return;
+        }
+
+        await joinUserVoiceChannel(
+            chatInteraction.guild.id,
+            voiceChannel,
+            chatInteraction.guild.voiceAdapterCreator,
+            chatInteraction.channelId
+        );
+        await chatInteraction.reply('تم الدخول إلى القناة الصوتية.');
+    }
+});
+
+client.on('messageCreate', async (message) => {
+    if (message.author.bot || !client.user) return;
+    if (!message.mentions.users.has(client.user.id) || message.mentions.everyone) return;
+
+    const prompt = message.content
+        .replace(new RegExp(`<@!?${client.user.id}>`, 'g'), '')
+        .trim();
+
+    if (['join', '/join', 'انضم', 'ادخل'].includes(prompt.toLowerCase())) {
+        const voiceChannel: VoiceBasedChannel | null | undefined = message.member?.voice.channel;
+        if (!voiceChannel || !message.guild) {
+            await message.reply('يجب أن تكون في قناة صوتية أولاً.');
+            return;
+        }
+
+        await joinUserVoiceChannel(
+            message.guild.id,
+            voiceChannel,
+            message.guild.voiceAdapterCreator,
+            message.channel.id
+        );
+        await message.reply('تم الدخول إلى القناة الصوتية.');
+        return;
+    }
+
+    if (!prompt) return;
+
+    await message.channel.sendTyping();
+    try {
+        const answer = await askAI(prompt, message.channel.id);
+        await message.reply(answer);
+        await speakInVoiceChannel(message.guildId || '', answer);
+    } catch (err: any) {
+        console.error('Groq error:', err);
+        await message.reply(`خطأ في الاتصال بالخدمة: ${err?.message || err}`);
+    }
+});
+
+client.once('clientReady', async () => {
+    console.log(`Bot is online as ${client.user?.tag} using model ${MODEL_ID}`);
+    const token = process.env.DISCORD_TOKEN;
+    const clientId = process.env.CLIENT_ID;
+    if (token && clientId) {
+        try {
+            await registerSlashCommands(token, clientId);
+        } catch (err) {
+            console.error('Failed to register slash commands:', err);
+        }
+    }
+});
+
+if (!process.env.DISCORD_TOKEN) {
+    throw new Error('DISCORD_TOKEN غير مضبوط في متغيرات البيئة.');
+}
+
+client.login(process.env.DISCORD_TOKEN);
