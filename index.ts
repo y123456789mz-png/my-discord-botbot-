@@ -1,216 +1,211 @@
-import { Client, GatewayIntentBits, Message } from 'discord.js';
-import dotenv from 'dotenv';
+import { Client, GatewayIntentBits } from 'discord.js';
+import { 
+    joinVoiceChannel, 
+    createAudioPlayer, 
+    createAudioResource, 
+    StreamType,
+    AudioPlayerStatus,
+    getVoiceConnection
+} from '@discordjs/voice';
 import http from 'http';
+import { join } from 'path';
+import ffmpeg from 'ffmpeg-static';
 
-dotenv.config();
+// استدعاء مكتبة التشفير لضمان التوافق مع قنوات ديسكورد
+try {
+    require('libsodium-wrappers');
+} catch (e) {
+    console.log("libsodium fallback loading.");
+}
 
-// ================ سيرفر HTTP ================
-const server = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/html' });
-    res.end(`
-        <!DOCTYPE html>
-        <html>
-        <head><title>Toriel Bot</title></head>
-        <body style="background: #1a1a2e; color: #fff; font-family: Arial; text-align: center; padding: 50px;">
-            <h1>🐐 Toriel is Running!</h1>
-            <p>Status: <span style="color: #4CAF50;">● Online</span></p>
-            <small>Discord Bot by Casper</small>
-        </body>
-        </html>
-    `);
-});
-server.listen(process.env.PORT || 3000);
+// --- 1. بوابة وهمية لـ Render ---
+http.createServer((req, res) => {
+    res.writeHead(200);
+    res.end("AI Bot is Ready.");
+}).listen(process.env.PORT || 3000);
 
-// ================ إعداد البوت ================
+// --- 2. الذاكرة المؤقتة (تتذكر آخر 9 رسائل لكل قناة) ---
+interface ChatMessage {
+    role: 'user' | 'assistant' | 'system';
+    content: string;
+}
+
+const memoryStore: Record<string, ChatMessage[]> = {};
+const MAX_HISTORY = 9;
+
+function getHistory(channelId: string): ChatMessage[] {
+    if (!memoryStore[channelId]) {
+        memoryStore[channelId] = [];
+    }
+    return memoryStore[channelId];
+}
+
+function saveToHistory(channelId: string, role: 'user' | 'assistant', content: string) {
+    const history = getHistory(channelId);
+    history.push({ role, content });
+    if (history.length > MAX_HISTORY) {
+        history.shift();
+    }
+}
+
+// --- 3. دالة الذكاء الاصطناعي المباشر (بدون شخصية) ---
+async function askAI(prompt: string, channelId: string): Promise<string> {
+    const GROQ_KEY = process.env.GROQ_API_KEY;
+    if (!GROQ_KEY) {
+        return "❌ GROQ_API_KEY غير موجود في متغيرات البيئة.";
+    }
+
+    const history = getHistory(channelId);
+
+    const systemPrompt: ChatMessage = {
+        role: "system",
+        content: "أنت مساعد ذكاء اصطناعي مباشر ودقيق ومحايد. أجب بوضوح واختصار ودون أي شخصية أو ألقاب أو مجاملات أو عبارات مثل عزيزي. رد بنفس لغة سؤال المستخدم."
+    };
+
+    const messages: ChatMessage[] = [
+        systemPrompt,
+        ...history,
+        { role: "user", content: prompt }
+    ];
+
+    try {
+        const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+            method: "POST",
+            headers: {
+                "Authorization": `Bearer ${GROQ_KEY}`,
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                model: "llama-3.3-70b-specdec",
+                messages,
+                temperature: 0.4,
+                max_completion_tokens: 2048,
+                top_p: 1,
+                stream: false
+            })
+        });
+
+        if (!response.ok) {
+            const errBody = await response.text();
+            console.error(`❌ Groq Error (${response.status}): ${errBody}`);
+            return `❌ خطأ من Groq (${response.status}): \`${errBody.substring(0, 180)}\``;
+        }
+
+        const data: any = await response.json();
+        const reply: string = data?.choices?.[0]?.message?.content?.trim() || "";
+
+        if (!reply) {
+            return "❌ لم يتم استلام نص من النموذج.";
+        }
+
+        saveToHistory(channelId, "user", prompt);
+        saveToHistory(channelId, "assistant", reply);
+
+        return reply;
+    } catch (error: any) {
+        console.error("❌ Connection Error:", error);
+        return `❌ خطأ في الاتصال: \`${error?.message || error}\``;
+    }
+}
+
+// --- 4. تشغيل الصوت في الروم الصوتية ---
+function playGreetingSound(connection: any) {
+    try {
+        const player = createAudioPlayer();
+        const audioPath = join(__dirname, '..', 'hey.mp3');
+        console.log(`📡 [Sound] تشغيل الملف: ${audioPath}`);
+
+        const resource = createAudioResource(audioPath, {
+            inputType: StreamType.Arbitrary,
+            inlineVolume: true
+        });
+
+        if (resource.volume) {
+            resource.volume.setVolume(1.0);
+        }
+
+        connection.subscribe(player);
+        connection.setSpeaking(true);
+        player.play(resource);
+
+        player.on(AudioPlayerStatus.Playing, () => {
+            console.log("✅ [Sound] بدأ تشغيل الصوت.");
+        });
+
+        player.on(AudioPlayerStatus.Idle, () => {
+            connection.setSpeaking(false);
+        });
+
+        player.on('error', (error) => {
+            connection.setSpeaking(false);
+            console.error("❌ [Sound] خطأ المشغل:", error.message);
+        });
+    } catch (error) {
+        console.error("❌ [Sound] فشل إنشاء مصدر الصوت:", error);
+    }
+}
+
+// --- 5. إعدادات بوت ديسكورد ---
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
-        GatewayIntentBits.MessageContent
+        GatewayIntentBits.MessageContent,
+        GatewayIntentBits.GuildVoiceStates
     ]
 });
 
-// ================ 100 GIF أنمي من Tenor (شغالة 100%) ================
-const GIFS = [
-    // 😊 Happy/Smiling
-    'https://media1.tenor.com/m/Z619x33eD0cAAAAd/anime-smile.gif',
-    'https://media1.tenor.com/m/j-WxKxRXWAIAAAAd/anime-happy.gif',
-    'https://media1.tenor.com/m/6xHqJkYP7bMAAAAd/anime-dance.gif',
-    'https://media1.tenor.com/m/2e_dM-uQk-kAAAAd/reading-book-anime.gif',
-    'https://media1.tenor.com/m/8vBxHqJkPYoAAAAd/anime-laugh.gif',
-    'https://media1.tenor.com/m/9tK9VlJzQy0AAAAd/anime-love.gif',
-    'https://media1.tenor.com/m/4XqNvJkMHcYAAAAd/anime-blush.gif',
-    'https://media1.tenor.com/m/x8v1vLgHrP0AAAAd/anime-cute.gif',
-    'https://media1.tenor.com/m/h9s1-L7fS6UAAAAd/anime-wave.gif',
-    'https://media1.tenor.com/m/a-4467qZq2kAAAAd/anime-tea.gif',
-    // 😡 Angry
-    'https://media1.tenor.com/m/1l6G7L7Y9YAAAAAd/osaka-azumanga-daioh.gif',
-    'https://media1.tenor.com/m/Ka9J5ZQ3d9kAAAAd/anime-angry.gif',
-    'https://media1.tenor.com/m/7qL2JkP8XYoAAAAd/anime-punch.gif',
-    'https://media1.tenor.com/m/h9s1-L7fS6UAAAAd/anime-wave.gif',
-    // 😢 Sad
-    'https://media1.tenor.com/m/5Hn5J7VKvNkAAAAd/anime-cry.gif',
-    'https://media1.tenor.com/m/7mK8JHqPmjUAAAAd/anime-sad.gif',
-    'https://media1.tenor.com/m/9pLqJkQ7HmIAAAAd/anime-depressed.gif',
-    // 😍 Romantic
-    'https://media1.tenor.com/m/a-4467qZq2kAAAAd/anime-tea.gif',
-    'https://media1.tenor.com/m/2e_dM-uQk-kAAAAd/reading-book-anime.gif',
-    'https://media1.tenor.com/m/9tK9VlJzQy0AAAAd/anime-love.gif',
-    'https://media1.tenor.com/m/x8v1vLgHrP0AAAAd/anime-cute.gif',
-    // 🤔 Confused
-    'https://media1.tenor.com/m/8jVKv7JPMjIAAAAd/anime-thinking.gif',
-    'https://media1.tenor.com/m/4rXqNvJkMHcYAAAAd/anime-question.gif',
-    'https://media1.tenor.com/m/9mKvL7PJqH0AAAAd/anime-confused.gif'
-];
+client.on('voiceStateUpdate', (oldState, newState) => {
+    if (newState.member?.user.bot) return;
 
-// ================ اختيار GIF حسب المشاعر ================
-function getGifByEmotion(text: string): string {
-    const lowerText = text.toLowerCase();
-    
-    const emotions = {
-        romantic: ['حب', 'عشق', 'غرام', 'رومنسي', 'حبيبي', 'قلب', 'شوق', 'عيون'],
-        angry: ['غضب', 'زعل', 'معصب', 'غيظ', 'نرفز', 'حرق', 'كتمة'],
-        happy: ['فرح', 'سعيد', 'ضحك', 'مبسوط', 'مرتاح', 'هلا', 'تمام', 'حلو'],
-        sad: ['حزين', 'بكي', 'زعلان', 'مكتئب', 'تعيس', 'مقهور', 'ضيق'],
-        confused: ['محتار', 'حيران', 'مدري', 'مافهمت', 'غريب', 'عجيب']
-    };
-
-    for (const [emotion, keywords] of Object.entries(emotions)) {
-        for (const keyword of keywords) {
-            if (lowerText.includes(keyword)) {
-                const emotionIndex = Object.keys(emotions).indexOf(emotion);
-                const start = emotionIndex * 3;
-                const end = start + 3;
-                const emotionGifs = GIFS.slice(start, end);
-                return emotionGifs[Math.floor(Math.random() * emotionGifs.length)];
-            }
+    if (oldState.channelId !== newState.channelId && newState.channelId !== null) {
+        const connection = getVoiceConnection(newState.guild.id);
+        if (connection && connection.joinConfig.channelId === newState.channelId) {
+            console.log(`👤 ${newState.member?.user.tag} دخل الروم.`);
+            setTimeout(() => {
+                playGreetingSound(connection);
+            }, 3500);
         }
     }
-
-    return GIFS[Math.floor(Math.random() * Math.min(GIFS.length, 10))];
-}
-
-// ================ الاتصال بـ OpenRouter ================
-async function getAIResponse(prompt: string): Promise<string> {
-    try {
-        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`
-            },
-            body: JSON.stringify({
-                // ✅ النموذج المطلوب
-                model: 'meta-llama/llama-3.2-3b-instruct:free',
-                messages: [
-                    { 
-                        role: 'system', 
-                        content: `أنتِ "Toriel" من لعبة Undertale. شخصيتكِ هادئة، حكيمة، وأمومية.
-
-شروط صارمة:
-1. تحدثي بلهجة سعودية خفيفة ورايقة.
-2. ممنوع الكرنج أو الردود الطفولية تماماً.
-3. إذا ما تعرفين المعلومة، قولي "ما أعرف" أو "علمي علمك" ولا تخترعين.
-4. ردودك مختصرة ومباشرة (3-4 جمل كحد أقصى).
-5. خلي ردودك مفيدة ومحترمة ودائماً فيها لمسة حنان.`
-                    },
-                    { 
-                        role: 'user', 
-                        content: prompt 
-                    }
-                ],
-                temperature: 0.7,
-                max_tokens: 200
-            })
-        });
-
-        const data = await response.json();
-        
-        // التحقق من الأخطاء
-        if (!response.ok) {
-            console.error('❌ خطأ في OpenRouter:', response.status, data);
-            if (response.status === 401) {
-                return 'آسفة، مفتاح البوت مو شغال. كلم كاسبر يصلحه.';
-            }
-            if (response.status === 429) {
-                return 'آسفة، وصلت للحد المجاني اليومي. جرب بكره.';
-            }
-            return 'عذراً، واجهت مشكلة حالياً. جرب بعد شوي.';
-        }
-
-        if (!data.choices || !data.choices[0]?.message?.content) {
-            console.error('❌ رد غير متوقع من OpenRouter:', data);
-            return 'ما جاني رد واضح من النظام. جرب بعد شوي.';
-        }
-
-        return data.choices[0].message.content;
-        
-    } catch (error) {
-        console.error('❌ خطأ في الاتصال:', error);
-        return 'عذراً، واجهت مشكلة في الاتصال. جرب بعد شوي.';
-    }
-}
-
-// ================ دالة معالجة الردود ================
-async function handleResponse(prompt: string, message: Message) {
-    try {
-        await message.channel.sendTyping();
-
-        const reply = await getAIResponse(prompt);
-        const gif = getGifByEmotion(prompt + ' ' + reply);
-        
-        await message.reply(`${reply}\n\n${gif}`);
-    } catch (error) {
-        console.error('❌ خطأ:', error);
-        const gif = GIFS[Math.floor(Math.random() * GIFS.length)];
-        await message.reply(`عذراً، واجهت مشكلة. جرب بعد شوي.\n${gif}`);
-    }
-}
-
-// ================ حدث تشغيل البوت ================
-client.once('ready', () => {
-    console.log(`✅ تم تشغيل البوت بنجاح!`);
-    console.log(`📌 اسم البوت: ${client.user?.tag}`);
-    console.log(`📊 عدد السيرفرات: ${client.guilds.cache.size}`);
-    console.log(`🎯 عدد الـ GIFs: ${GIFS.length}`);
 });
 
-// ================ حدث الرسائل ================
-client.on('messageCreate', async (message: Message) => {
+client.on('messageCreate', async (message) => {
     if (message.author.bot) return;
 
-    if (message.mentions.users.has(client.user!.id)) {
-        const prompt = message.content
-            .replace(new RegExp(`<@!?${client.user?.id}>`, 'g'), '')
-            .trim();
+    const isMentioned = message.mentions.users.has(client.user!.id);
+    if (!isMentioned || message.mentions.everyone) return;
 
-        if (!prompt) {
-            const gif = GIFS[Math.floor(Math.random() * GIFS.length)];
-            await message.reply(`هلا بك 🌸 مناديني تبي شيء؟\n${gif}`);
-            return;
+    const prompt = message.content.replace(new RegExp(`<@!?${client.user!.id}>`, 'g'), '').trim();
+
+    if (['join', '/join', 'انضم', 'ادخل'].includes(prompt.toLowerCase())) {
+        if (message.member?.voice.channel) {
+            const connection = joinVoiceChannel({
+                channelId: message.member.voice.channel.id,
+                guildId: message.guildId!,
+                adapterCreator: message.guild!.voiceAdapterCreator,
+                selfDeaf: false,
+                selfMute: false
+            });
+
+            setTimeout(() => {
+                playGreetingSound(connection);
+            }, 3000);
+
+            return message.reply("تم الدخول إلى القناة الصوتية.");
+        } else {
+            return message.reply("يجب أن تكون في قناة صوتية أولاً.");
         }
-
-        await handleResponse(prompt, message);
     }
+
+    if (!prompt) return;
+
+    await message.channel.sendTyping();
+    const answer = await askAI(prompt, message.channel.id);
+    await message.reply(answer);
 });
 
-// ================ تشغيل البوت ================
-client.login(process.env.DISCORD_TOKEN).catch(error => {
-    console.error('❌ فشل تسجيل الدخول:', error);
-    process.exit(1);
+client.once('clientReady', () => {
+    console.log("✅ Bot is online.");
 });
 
-// ================ معالجة إيقاف البوت ================
-process.on('SIGINT', () => {
-    console.log('🛑 جاري إيقاف البوت...');
-    client.destroy();
-    server.close();
-    process.exit(0);
-});
-
-process.on('SIGTERM', () => {
-    console.log('🛑 جاري إيقاف البوت...');
-    client.destroy();
-    server.close();
-    process.exit(0);
-});
+client.login(process.env.DISCORD_TOKEN);
