@@ -20,7 +20,7 @@ import {
 import { EdgeTTS } from 'node-edge-tts';
 import Groq from 'groq-sdk';
 import http from 'http';
-import { existsSync, unlinkSync, createWriteStream } from 'fs';
+import { existsSync, unlinkSync, createWriteStream, createReadStream } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { pipeline } from 'stream/promises';
@@ -129,7 +129,7 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
 // --- 3. تحويل الصوت إلى نص عبر Whisper على Groq ---
 async function transcribeAudioFile(filePath: string): Promise<string> {
     const transcription = await groq.audio.transcriptions.create({
-        file: require('fs').createReadStream(filePath),
+        file: createReadStream(filePath),
         model: STT_MODEL_ID,
         temperature: 0.0
     });
@@ -142,20 +142,37 @@ function detectArabic(text: string): boolean {
 }
 
 async function synthesizeSpeechFile(text: string): Promise<string | null> {
-    const cleanText = text.replace(/[*_`#>-]/g, ' ').replace(/\s+/g, ' ').trim();
+    const cleanText = text
+        .replace(/[*_`#>-]/g, ' ')
+        .replace(/[^\u0600-\u06FFa-zA-Z0-9\s.,!?؟،]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 600);
+
     if (!cleanText) return null;
 
-    const voice = detectArabic(cleanText) ? 'ar-SA-HamedNeural' : 'en-US-GuyNeural';
+    const isArabic = detectArabic(cleanText);
+    const voice = isArabic ? 'ar-SA-HamedNeural' : 'en-US-GuyNeural';
+    const lang = isArabic ? 'ar-SA' : 'en-US';
     const outPath = join(tmpdir(), `tts-${Date.now()}-${Math.random().toString(36).slice(2)}.mp3`);
 
-    const tts = new EdgeTTS({
-        voice,
-        lang: detectArabic(cleanText) ? 'ar-SA' : 'en-US',
-        outputFormat: 'audio-24khz-48kbitrate-mono-mp3'
-    });
+    try {
+        const tts = new EdgeTTS({
+            voice,
+            lang,
+            outputFormat: 'audio-24khz-48kbitrate-mono-mp3'
+        });
 
-    await tts.ttsPromise(cleanText, outPath);
-    return existsSync(outPath) ? outPath : null;
+        await tts.ttsPromise(cleanText, outPath);
+        if (!existsSync(outPath)) {
+            console.error('EdgeTTS لم ينشئ ملف الصوت:', outPath);
+            return null;
+        }
+        return outPath;
+    } catch (err: any) {
+        console.error('EdgeTTS error:', err?.message || err);
+        return null;
+    }
 }
 
 function playAudioFile(connection: VoiceConnection, filePath: string, deleteAfter = false): void {
@@ -200,10 +217,16 @@ function playAudioFile(connection: VoiceConnection, filePath: string, deleteAfte
 
 async function speakInVoiceChannel(guildId: string, text: string): Promise<boolean> {
     const connection = getVoiceConnection(guildId);
-    if (!connection) return false;
+    if (!connection) {
+        console.warn('لا يوجد اتصال صوتي نشط للسيرفر:', guildId);
+        return false;
+    }
 
     const ttsFile = await synthesizeSpeechFile(text);
-    if (!ttsFile) return false;
+    if (!ttsFile) {
+        console.warn('فشل توليد ملف TTS للنص:', text.slice(0, 80));
+        return false;
+    }
 
     playAudioFile(connection, ttsFile, true);
     return true;
@@ -214,6 +237,8 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
     const receiver = connection.receiver;
 
     receiver.speaking.on('start', (userId) => {
+        console.log(`Started receiving voice from user ${userId}`);
+
         const opusStream = receiver.subscribe(userId, {
             end: {
                 behavior: EndBehaviorType.AfterSilence,
@@ -228,6 +253,7 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
             .then(async () => {
                 try {
                     const spokenText = await transcribeAudioFile(rawOpusPath);
+                    console.log('Transcribed speech:', spokenText);
                     if (!spokenText) return;
 
                     const aiReply = await askAI(spokenText, textChannelId);
@@ -236,8 +262,8 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
                         await channel.send(`**صوت:** ${spokenText}\n${aiReply}`);
                     }
                     await speakInVoiceChannel(connection.joinConfig.guildId, aiReply);
-                } catch (err) {
-                    console.error('Voice conversation pipeline error:', err);
+                } catch (err: any) {
+                    console.error('Voice conversation pipeline error:', err?.message || err);
                 } finally {
                     if (existsSync(rawOpusPath)) {
                         try {
@@ -246,7 +272,8 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
                     }
                 }
             })
-            .catch(() => {
+            .catch((err) => {
+                console.error('Opus stream pipeline error:', err?.message || err);
                 if (existsSync(rawOpusPath)) {
                     try {
                         unlinkSync(rawOpusPath);
@@ -270,11 +297,13 @@ async function joinUserVoiceChannel(
         selfMute: false
     });
 
-    attachVoiceListener(connection, textChannelId);
-
     setTimeout(() => {
         playAudioFile(connection, AUDIO_FILE, false);
-    }, 3000);
+    }, 1500);
+
+    setTimeout(() => {
+        attachVoiceListener(connection, textChannelId);
+    }, 4500);
 
     return connection;
 }
