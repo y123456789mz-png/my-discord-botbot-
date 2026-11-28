@@ -234,6 +234,18 @@ async function speakInVoiceChannel(guildId: string, text: string): Promise<boole
 }
 
 // --- 5. الاستماع لصوت المستخدم في الروم الصوتية ---
+function createOpusHeadBuffer(channels = 2, sampleRate = 48000, preSkip = 0): Buffer {
+    const buf = Buffer.alloc(19);
+    buf.write('OpusHead', 0, 'ascii');
+    buf.writeUInt8(1, 8);
+    buf.writeUInt8(channels, 9);
+    buf.writeUInt16LE(preSkip, 10);
+    buf.writeUInt32LE(sampleRate, 12);
+    buf.writeInt16LE(0, 16);
+    buf.writeUInt8(0, 18);
+    return buf;
+}
+
 function attachVoiceListener(connection: VoiceConnection, textChannelId: string): void {
     const receiver = connection.receiver;
 
@@ -248,11 +260,7 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
         });
 
         const oggStream = new prism.opus.OggLogicalBitstream({
-            opusHead: new prism.opus.OpusHead({
-                channelCount: 2,
-                sampleRate: 48000,
-                preSkip: 0
-            }),
+            opusHead: createOpusHeadBuffer(2, 48000, 0),
             pageSizeControl: {
                 maxPackets: 10
             }
