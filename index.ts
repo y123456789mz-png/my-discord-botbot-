@@ -20,7 +20,7 @@ try {
     console.log('libsodium fallback loading.');
 }
 
-const MODEL_ID = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
+const MODEL_ID = process.env.GROQ_MODEL || '';
 const MAX_HISTORY_MESSAGES = 9;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
@@ -42,6 +42,32 @@ http.createServer((_req, res) => {
 const groq = new Groq({
     apiKey: process.env.GROQ_API_KEY
 });
+
+async function listAvailableModels(): Promise<string[]> {
+    const apiKey = process.env.GROQ_API_KEY;
+    if (!apiKey) {
+        throw new Error('GROQ_API_KEY غير مضبوط في متغيرات البيئة.');
+    }
+
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+        method: 'GET',
+        headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json'
+        }
+    });
+
+    if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`${res.status} ${errText}`);
+    }
+
+    const data: any = await res.json();
+    const ids: string[] = Array.isArray(data?.data)
+        ? data.data.map((m: any) => m?.id).filter(Boolean)
+        : [];
+    return ids;
+}
 
 type ChatRole = 'user' | 'assistant';
 
@@ -76,6 +102,11 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
         return 'GROQ_API_KEY غير مضبوط في متغيرات البيئة.';
     }
 
+    const targetModel = MODEL_ID || (await listAvailableModels())[0];
+    if (!targetModel) {
+        return 'لم يتم العثور على أي نموذج متاح في Groq.';
+    }
+
     const history = getChannelMemory(channelId);
     const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
         { role: 'system', content: SYSTEM_PROMPT },
@@ -84,7 +115,7 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
     ];
 
     const completion = await groq.chat.completions.create({
-        model: MODEL_ID,
+        model: targetModel,
         messages
     });
 
@@ -163,6 +194,16 @@ client.on('messageCreate', async (message) => {
         .replace(new RegExp(`<@!?${client.user.id}>`, 'g'), '')
         .trim();
 
+    if (['models', 'الموديلات'].includes(prompt.toLowerCase())) {
+        try {
+            const models = await listAvailableModels();
+            await message.reply(models.length ? models.join('\n') : 'لا توجد موديلات متاحة.');
+        } catch (err: any) {
+            await message.reply(`خطأ في جلب الموديلات: ${err?.message || err}`);
+        }
+        return;
+    }
+
     if (['join', '/join', 'انضم', 'ادخل'].includes(prompt.toLowerCase())) {
         const voiceChannel: VoiceBasedChannel | null | undefined = message.member?.voice.channel;
         if (!voiceChannel || !message.guild) {
@@ -197,8 +238,14 @@ client.on('messageCreate', async (message) => {
     }
 });
 
-client.once('clientReady', () => {
+client.once('clientReady', async () => {
     console.log(`Bot is online as ${client.user?.tag}`);
+    try {
+        const models = await listAvailableModels();
+        console.log('Available Groq models:', models);
+    } catch (err) {
+        console.error('Failed to fetch Groq models:', err);
+    }
 });
 
 if (!process.env.DISCORD_TOKEN) {
