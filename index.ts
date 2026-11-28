@@ -41,7 +41,7 @@ const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 const SYSTEM_PROMPT =
     'أنت مساعد ذكاء اصطناعي مباشر ودقيق ومحايد. ' +
     'أجب بوضوح واختصار ودون أي شخصية أو ألقاب أو مجاملات. ' +
-    'رد بنفس لغة سؤال المستخدم.';
+    'رد بنفس لغة سؤال المستخدم، وإذا كان الكلام كلمة عربية مكتوبة بحروف لاتينية مثل Marhaban فتعامل معها كتحية عربية ورد بالعربية.';
 
 // --- 1. بوابة HTTP لـ Render ---
 const port = Number(process.env.PORT || 3000);
@@ -132,6 +132,7 @@ async function transcribeAudioFile(filePath: string): Promise<string> {
     const transcription = await groq.audio.transcriptions.create({
         file: createReadStream(filePath),
         model: STT_MODEL_ID,
+        language: 'ar',
         temperature: 0.0
     });
     return (transcription?.text || '').trim();
@@ -278,12 +279,12 @@ function buildOggPage(
     const page = Buffer.alloc(headerLen + payloadSize);
 
     page.write('OggS', 0, 'ascii');
-    page.writeUInt8(0, 4); // version
-    page.writeUInt8(headerType, 5); // BOS = 2, EOS = 4, normal = 0
+    page.writeUInt8(0, 4);
+    page.writeUInt8(headerType, 5);
     page.writeBigInt64LE(granulePos, 6);
     page.writeUInt32LE(serialNumber >>> 0, 14);
     page.writeUInt32LE(pageSequence >>> 0, 18);
-    page.writeUInt32LE(0, 22); // CRC placeholder
+    page.writeUInt32LE(0, 22);
     page.writeUInt8(lacing.length, 26);
 
     for (let i = 0; i < lacing.length; i++) {
@@ -319,7 +320,7 @@ function createOpusTagsPacket(vendor = 'discord-bot'): Buffer {
     buf.write('OpusTags', 0, 'ascii');
     buf.writeUInt32LE(vendorBuf.length, 8);
     vendorBuf.copy(buf, 12);
-    buf.writeUInt32LE(0, 12 + vendorBuf.length); // 0 user comments
+    buf.writeUInt32LE(0, 12 + vendorBuf.length);
     return buf;
 }
 
@@ -362,7 +363,6 @@ function createOggOpusMuxerStream(targetWriteStream: Writable): Writable {
             try {
                 ensureHeaders();
                 if (chunk && chunk.length > 0) {
-                    // كل حزمة Opus من ديسكورد غالباً تمثل 20ms أي 960 عينة عند 48kHz
                     granulePos += 960n;
                     pendingPackets.push(Buffer.from(chunk));
                     if (pendingPackets.length >= 10) {
@@ -386,7 +386,7 @@ function createOggOpusMuxerStream(targetWriteStream: Writable): Writable {
     });
 }
 
-// --- 6. الاستماع لصوت المستخدم في الروم الصوتية ---
+// --- 6. الاستماع لصوت المستخدم في الروم الصوتية والرد صوتياً فقط ---
 function attachVoiceListener(connection: VoiceConnection, textChannelId: string): void {
     const receiver = connection.receiver;
 
@@ -418,11 +418,6 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
                     if (!spokenText) return;
 
                     const aiReply = await askAI(spokenText, textChannelId);
-                    const channel = await client.channels.fetch(textChannelId).catch(() => null);
-                    if (channel && channel.isTextBased() && 'send' in channel) {
-                        await channel.send(`**صوت:** ${spokenText}\n${aiReply}`);
-                    }
-
                     await speakInVoiceChannel(connection.joinConfig.guildId, aiReply);
                 } catch (err: any) {
                     console.error('Voice conversation pipeline error:', err?.message || err);
