@@ -49,7 +49,8 @@ const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 // --- إعدادات التقاط الصوت وكلمات النداء ---
 const MIN_AUDIO_BYTES = 1600;
 const SILENCE_DURATION_MS = 1200;
-const WAKE_WORDS = ['جوسر', 'صديق'];
+const WAKE_WORDS_AR = ['جوسر', 'صديق'];
+const WAKE_WORDS_EN = ['joeser', 'friend'];
 
 type BilingualCode = 'ar' | 'en';
 
@@ -259,33 +260,55 @@ function extractPromptIfTriggered(spokenText: string, channelId: string): string
 
     const mode = getChannelLanguageCode(channelId);
     const fallbackGreeting = mode === 'en' ? 'Hey, what is up?' : 'هلا، سم؟';
+    const activeWakeWords = mode === 'en' ? [...WAKE_WORDS_EN, ...WAKE_WORDS_AR] : [...WAKE_WORDS_AR, ...WAKE_WORDS_EN];
 
-    if (!WAKE_WORDS.length) {
+    if (!activeWakeWords.length) {
         return rawText;
     }
 
-    const escapedWords = WAKE_WORDS.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    const anyPositionWakeRegex = new RegExp(`(?:^|[\\s،,.:!-]+)(?:يا\\s+)?(?:${escapedWords.join('|')})(?=$|[\\s،,.:!-]+)`, 'i');
+    const escapedWords = activeWakeWords.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const wakePattern = new RegExp(
+        `(?:^|[\\s،,.:!?؟!-]+)(?:يا\\s+|hey\\s+)?(?:${escapedWords.join('|')})(?=$|[\\s،,.:!?؟!-]+)`,
+        'i'
+    );
 
-    if (!anyPositionWakeRegex.test(rawText)) {
+    if (!wakePattern.test(rawText)) {
         return null;
     }
 
     const cleanedPrompt = rawText
-        .replace(new RegExp(`(?:^|[\\s،,.:!-]+)(?:يا\\s+)?(?:${escapedWords.join('|')})(?=$|[\\s،,.:!-]+)`, 'gi'), ' ')
+        .replace(
+            new RegExp(
+                `(?:^|[\\s،,.:!?؟!-]+)(?:يا\\s+|hey\\s+)?(?:${escapedWords.join('|')})(?=$|[\\s،,.:!?؟!-]+)`,
+                'gi'
+            ),
+            ' '
+        )
         .replace(/\s+/g, ' ')
         .trim();
 
     return cleanedPrompt || fallbackGreeting;
 }
 
-// --- 4. تحويل النص إلى صوت عربي أو إنجليزي عبر Edge TTS وتشغيله ---
-async function synthesizeSpeechFile(text: string, channelId: string): Promise<string | null> {
-    const cleanText = text
+// --- 4. تنظيف النص للشات (مع إيموجيات) وللصوت (بدون إيموجيات نهائياً) ---
+function stripEmojis(text: string): string {
+    return text
+        .replace(/\p{Extended_Pictographic}/gu, '')
+        .replace(/[\u200D\uFE0F]/g, '')
         .replace(/[*_`#>-]/g, ' ')
         .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 450);
+        .trim();
+}
+
+function formatChatReplyWithEmojis(text: string): string {
+    const clean = text.trim();
+    if (!clean) return clean;
+    if (/\p{Extended_Pictographic}/u.test(clean)) return clean;
+    return `${clean} 😄`;
+}
+
+async function synthesizeSpeechFile(text: string, channelId: string): Promise<string | null> {
+    const cleanText = stripEmojis(text).slice(0, 450);
 
     if (!cleanText) return null;
 
@@ -714,8 +737,7 @@ client.on('messageCreate', async (message) => {
     await message.channel.sendTyping();
     try {
         const answer = await askAI(prompt, message.channel.id);
-        await message.reply(answer);
-        await speakInVoiceChannel(message.guildId || '', answer, message.channel.id);
+        await message.reply(formatChatReplyWithEmojis(answer));
     } catch (err: any) {
         console.error('Groq error:', err);
         await message.reply(`خطأ في الاتصال بالخدمة: ${err?.message || err}`);
