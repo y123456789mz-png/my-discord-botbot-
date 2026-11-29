@@ -47,9 +47,9 @@ const MAX_HISTORY_MESSAGES = 9;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
 // --- إعدادات التقاط الصوت وكلمات النداء ---
-const MIN_AUDIO_BYTES = 1800;
+const MIN_AUDIO_BYTES = 2600;
 const SILENCE_DURATION_MS = 1400;
-const WAKE_WORDS = ['جوسر', 'يا صديق'];
+const WAKE_WORDS = ['جوسر', 'صديق'];
 
 interface VoiceLanguageConfig {
     label: string;
@@ -306,20 +306,41 @@ async function transcribeAudioFile(filePath: string): Promise<string> {
 }
 
 function isPureSilenceHallucination(text: string): boolean {
-    const lower = text.toLowerCase().trim();
+    const normalized = text
+        .replace(/[.،!؟?…]+$/g, '')
+        .trim()
+        .toLowerCase();
+
     const silencePhrases = [
+        'نانسي',
+        'قنقر',
+        'تقانقور',
+        'ترجمة نانسي قنقر',
+        'شكرا',
+        'شكراً',
+        'شكرا لكم',
+        'شكراً لكم',
+        'مرحبا',
+        'مرحباً',
+        'محادثة صوتية وطلبات تغيير اللغة',
         'اشترك في القناة',
         'لا تنس الاشتراك',
         'شكرا للمشاهدة',
         'subtitle',
         'subtitles'
     ];
-    return silencePhrases.some((phrase) => lower === phrase || lower.includes(phrase));
+
+    return silencePhrases.includes(normalized);
 }
 
 function extractPromptIfTriggered(spokenText: string): string | null {
     const rawText = spokenText.replace(/\s+/g, ' ').trim();
-    if (!rawText || isPureSilenceHallucination(rawText)) {
+    if (!rawText) {
+        return null;
+    }
+
+    if (isPureSilenceHallucination(rawText)) {
+        console.log('Filtered likely Whisper hallucination:', rawText);
         return null;
     }
 
