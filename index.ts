@@ -46,14 +46,13 @@ const STT_MODEL_ID = 'whisper-large-v3-turbo';
 const MAX_HISTORY_MESSAGES = 9;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
-// --- إعدادات الصوت وكلمات النداء ---
-const MIN_AUDIO_BYTES = 3800;
-const SILENCE_DURATION_MS = 1700;
+// --- إعدادات التقاط الصوت وكلمات النداء ---
+const MIN_AUDIO_BYTES = 1800;
+const SILENCE_DURATION_MS = 1400;
 const WAKE_WORDS = ['جوسر', 'يا صديق'];
 
 interface VoiceLanguageConfig {
     label: string;
-    sttLang: string;
     ttsVoice: string;
     ttsLang: string;
     systemInstruction: string;
@@ -63,7 +62,6 @@ interface VoiceLanguageConfig {
 const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     ar: {
         label: 'العربية',
-        sttLang: 'ar',
         ttsVoice: 'ar-SA-HamedNeural',
         ttsLang: 'ar-SA',
         systemInstruction: 'أجب دائماً باللغة العربية بوضوح واختصار ودون حشو.',
@@ -71,7 +69,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     en: {
         label: 'الإنجليزية',
-        sttLang: 'en',
         ttsVoice: 'en-US-GuyNeural',
         ttsLang: 'en-US',
         systemInstruction: 'Always reply in clear, concise English suitable for voice chat.',
@@ -79,7 +76,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     fr: {
         label: 'الفرنسية',
-        sttLang: 'fr',
         ttsVoice: 'fr-FR-HenriNeural',
         ttsLang: 'fr-FR',
         systemInstruction: 'Réponds toujours en français clair et concis pour le chat vocal.',
@@ -87,7 +83,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     es: {
         label: 'الإسبانية',
-        sttLang: 'es',
         ttsVoice: 'es-ES-AlvaroNeural',
         ttsLang: 'es-ES',
         systemInstruction: 'Responde siempre en español claro y breve para chat de voz.',
@@ -95,7 +90,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     de: {
         label: 'الألمانية',
-        sttLang: 'de',
         ttsVoice: 'de-DE-ConradNeural',
         ttsLang: 'de-DE',
         systemInstruction: 'Antworte immer klar und kurz auf Deutsch für den Sprachchat.',
@@ -103,7 +97,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     tr: {
         label: 'التركية',
-        sttLang: 'tr',
         ttsVoice: 'tr-TR-AhmetNeural',
         ttsLang: 'tr-TR',
         systemInstruction: 'Sesli sohbet için her zaman açık ve kısa Türkçe yanıt ver.',
@@ -111,7 +104,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     ja: {
         label: 'اليابانية',
-        sttLang: 'ja',
         ttsVoice: 'ja-JP-KeitaNeural',
         ttsLang: 'ja-JP',
         systemInstruction: 'ボイスチャット向けに常に簡潔で分かりやすい日本語で答えてください。',
@@ -119,7 +111,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     ko: {
         label: 'الكورية',
-        sttLang: 'ko',
         ttsVoice: 'ko-KR-InJoonNeural',
         ttsLang: 'ko-KR',
         systemInstruction: '음성 채팅에 맞게 항상 간결하고 명확한 한국어로 답하세요.',
@@ -127,7 +118,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     ru: {
         label: 'الروسية',
-        sttLang: 'ru',
         ttsVoice: 'ru-RU-DmitryNeural',
         ttsLang: 'ru-RU',
         systemInstruction: 'Всегда отвечай кратко и понятно на русском языке для голосового чата.',
@@ -135,7 +125,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     it: {
         label: 'الإيطالية',
-        sttLang: 'it',
         ttsVoice: 'it-IT-DiegoNeural',
         ttsLang: 'it-IT',
         systemInstruction: 'Rispondi sempre in italiano chiaro e breve per la chat vocale.',
@@ -143,7 +132,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     pt: {
         label: 'البرتغالية',
-        sttLang: 'pt',
         ttsVoice: 'pt-BR-AntonioNeural',
         ttsLang: 'pt-BR',
         systemInstruction: 'Responda sempre em português claro e conciso para chat de voz.',
@@ -151,7 +139,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     hi: {
         label: 'الهندية',
-        sttLang: 'hi',
         ttsVoice: 'hi-IN-MadhurNeural',
         ttsLang: 'hi-IN',
         systemInstruction: 'वॉइस चैट के लिए हमेशा स्पष्ट और संक्षिप्त हिंदी में उत्तर दें।',
@@ -159,7 +146,6 @@ const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
     },
     ur: {
         label: 'الأردية',
-        sttLang: 'ur',
         ttsVoice: 'ur-PK-AsadNeural',
         ttsLang: 'ur-PK',
         systemInstruction: 'وائس چیٹ کے لیے ہمیشہ واضح اور مختصر اردو میں جواب دیں۔',
@@ -309,77 +295,47 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
     return reply;
 }
 
-// --- 3. تحويل الصوت إلى نص وتنظيفه عبر Whisper على Groq ---
-async function transcribeAudioFile(filePath: string, channelId: string): Promise<string> {
-    const langCfg = getChannelLanguage(channelId);
+// --- 3. تحويل الصوت إلى نص كما هو عبر Whisper على Groq ---
+async function transcribeAudioFile(filePath: string): Promise<string> {
     const transcription = await groq.audio.transcriptions.create({
         file: createReadStream(filePath),
         model: STT_MODEL_ID,
-        language: langCfg.sttLang,
-        temperature: 0.0,
-        prompt: 'محادثة صوتية واضحة، مناداة مثل جوسر أو يا صديق، أسئلة مباشرة، وطلبات تغيير اللغة.'
+        temperature: 0.0
     });
-    return (transcription?.text || '').trim();
+    return (transcription?.text || '').replace(/\s+/g, ' ').trim();
 }
 
-function isLikelyHallucination(text: string): boolean {
-    const lower = text.toLowerCase();
-    const suspiciousPhrases = [
-        'نانسي',
-        'قنقر',
-        'تقانقور',
-        'ترجمة',
+function isPureSilenceHallucination(text: string): boolean {
+    const lower = text.toLowerCase().trim();
+    const silencePhrases = [
         'اشترك في القناة',
         'لا تنس الاشتراك',
         'شكرا للمشاهدة',
         'subtitle',
         'subtitles'
     ];
-    return suspiciousPhrases.some((phrase) => lower.includes(phrase));
-}
-
-function cleanTrailingNoiseWords(text: string): string {
-    return text
-        .replace(/\s+(?:يعد|هم|ام|اه|ايه)\s*[.،!؟]*$/u, '')
-        .replace(/\s+/g, ' ')
-        .trim();
+    return silencePhrases.some((phrase) => lower === phrase || lower.includes(phrase));
 }
 
 function extractPromptIfTriggered(spokenText: string): string | null {
-    const cleanedNoise = cleanTrailingNoiseWords(spokenText);
-    if (cleanedNoise.length < 2) return null;
-
-    if (!/[\u0600-\u06FFa-zA-Z\u3040-\u30ff\u4e00-\u9faf\uac00-\ud7af\u0400-\u04ff\u0900-\u097f]/.test(cleanedNoise)) {
-        return null;
-    }
-
-    if (isLikelyHallucination(cleanedNoise)) {
-        console.log('Filtered likely Whisper hallucination:', cleanedNoise);
+    const rawText = spokenText.replace(/\s+/g, ' ').trim();
+    if (!rawText || isPureSilenceHallucination(rawText)) {
         return null;
     }
 
     if (!WAKE_WORDS.length) {
-        return cleanedNoise;
+        return rawText;
     }
 
     const escapedWords = WAKE_WORDS.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     const wakePattern = new RegExp(`^(?:يا\\s+)?(?:${escapedWords.join('|')})[\\s،,.:!-]*`, 'i');
 
-    if (!wakePattern.test(cleanedNoise)) {
+    if (!wakePattern.test(rawText)) {
         return null;
     }
 
-    const afterWake = cleanTrailingNoiseWords(cleanedNoise.replace(wakePattern, '').trim());
-    if (!afterWake) {
-        return 'أهلاً، كيف أقدر أساعدك؟';
-    }
-
-    if (isLikelyHallucination(afterWake)) {
-        console.log('Filtered likely Whisper hallucination after wake word:', afterWake);
-        return null;
-    }
-
-    return afterWake;
+    const afterWake = rawText.replace(wakePattern, '').trim();
+    return afterWake || 'أهلاً';
 }
 
 // --- 4. تحويل النص إلى صوت عبر Edge TTS حسب لغة القناة وتشغيله ---
@@ -397,9 +353,10 @@ async function synthesizeSpeechFile(text: string, channelId: string): Promise<st
     if (!cleanText) return null;
 
     const langCfg = getChannelLanguage(channelId);
-    const useArabicFallback = langCfg.sttLang === 'ar' || detectArabic(cleanText);
-    const voice = useArabicFallback && langCfg.sttLang === 'ar' ? 'ar-SA-HamedNeural' : langCfg.ttsVoice;
-    const lang = useArabicFallback && langCfg.sttLang === 'ar' ? 'ar-SA' : langCfg.ttsLang;
+    const channelCode = channelLanguageCodes.get(channelId) || 'ar';
+    const useArabicVoice = channelCode === 'ar' && detectArabic(cleanText);
+    const voice = useArabicVoice ? 'ar-SA-HamedNeural' : langCfg.ttsVoice;
+    const lang = useArabicVoice ? 'ar-SA' : langCfg.ttsLang;
     const outPath = join(tmpdir(), `tts-${Date.now()}-${Math.random().toString(36).slice(2)}.mp3`);
 
     try {
@@ -670,7 +627,7 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
                         return;
                     }
 
-                    const spokenText = await transcribeAudioFile(oggFilePath, textChannelId);
+                    const spokenText = await transcribeAudioFile(oggFilePath);
                     console.log('Transcribed speech:', spokenText);
 
                     const prompt = extractPromptIfTriggered(spokenText);
