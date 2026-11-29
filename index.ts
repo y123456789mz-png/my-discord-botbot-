@@ -46,8 +46,8 @@ const STT_MODEL_ID = 'whisper-large-v3-turbo';
 const MAX_HISTORY_MESSAGES = 8;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
-// --- إعدادات الصوت وكلمات النداء ---
-const MIN_AUDIO_BYTES = 2600;
+// --- إعدادات التقاط الصوت وكلمات النداء ---
+const MIN_AUDIO_BYTES = 1600;
 const SILENCE_DURATION_MS = 1200;
 const WAKE_WORDS = ['جوسر', 'صديق'];
 
@@ -55,6 +55,7 @@ type BilingualCode = 'ar' | 'en';
 
 interface BilingualConfig {
     label: string;
+    sttLang: 'ar' | 'en';
     ttsVoice: string;
     ttsLang: string;
     systemInstruction: string;
@@ -64,6 +65,7 @@ interface BilingualConfig {
 const BILINGUAL_LANGUAGES: Record<BilingualCode, BilingualConfig> = {
     ar: {
         label: 'العربية',
+        sttLang: 'ar',
         ttsVoice: 'ar-SA-HamedNeural',
         ttsLang: 'ar-SA',
         systemInstruction:
@@ -72,6 +74,7 @@ const BILINGUAL_LANGUAGES: Record<BilingualCode, BilingualConfig> = {
     },
     en: {
         label: 'English',
+        sttLang: 'en',
         ttsVoice: 'en-US-GuyNeural',
         ttsLang: 'en-US',
         systemInstruction:
@@ -204,11 +207,13 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
     return reply;
 }
 
-// --- 3. تحويل الصوت إلى نص عبر Whisper على Groq ---
-async function transcribeAudioFile(filePath: string): Promise<string> {
+// --- 3. تحويل الصوت إلى نص حسب النمط الحالي للقناة ---
+async function transcribeAudioFile(filePath: string, channelId: string): Promise<string> {
+    const cfg = getChannelLanguageConfig(channelId);
     const transcription = await groq.audio.transcriptions.create({
         file: createReadStream(filePath),
         model: STT_MODEL_ID,
+        language: cfg.sttLang,
         temperature: 0.0
     });
     return (transcription?.text || '').replace(/\s+/g, ' ').trim();
@@ -235,7 +240,8 @@ function isHallucination(text: string): boolean {
         'لا تنس الاشتراك',
         'شكرا للمشاهدة',
         'subtitle',
-        'subtitles'
+        'subtitles',
+        'thank you'
     ];
 
     return blockedPhrases.includes(normalized);
@@ -247,26 +253,30 @@ function extractPromptIfTriggered(spokenText: string, channelId: string): string
         return null;
     }
 
-    // يقبل العربية أو الإنجليزية فقط ويتجاهل الحروف غير اللاتينية/العربية العشوائية
     if (!/[\u0600-\u06FFa-zA-Z]/.test(rawText)) {
         return null;
     }
 
-    const fallbackGreeting = getChannelLanguageCode(channelId) === 'en' ? 'Hey, what is up?' : 'هلا، سم؟';
+    const mode = getChannelLanguageCode(channelId);
+    const fallbackGreeting = mode === 'en' ? 'Hey, what is up?' : 'هلا، سم؟';
 
     if (!WAKE_WORDS.length) {
         return rawText;
     }
 
     const escapedWords = WAKE_WORDS.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    const wakePattern = new RegExp(`^(?:يا\\s+)?(?:${escapedWords.join('|')})[\\s،,.:!-]*`, 'i');
+    const anyPositionWakeRegex = new RegExp(`(?:^|[\\s،,.:!-]+)(?:يا\\s+)?(?:${escapedWords.join('|')})(?=$|[\\s،,.:!-]+)`, 'i');
 
-    if (!wakePattern.test(rawText)) {
+    if (!anyPositionWakeRegex.test(rawText)) {
         return null;
     }
 
-    const afterWake = rawText.replace(wakePattern, '').trim();
-    return afterWake || fallbackGreeting;
+    const cleanedPrompt = rawText
+        .replace(new RegExp(`(?:^|[\\s،,.:!-]+)(?:يا\\s+)?(?:${escapedWords.join('|')})(?=$|[\\s،,.:!-]+)`, 'gi'), ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    return cleanedPrompt || fallbackGreeting;
 }
 
 // --- 4. تحويل النص إلى صوت عربي أو إنجليزي عبر Edge TTS وتشغيله ---
@@ -550,7 +560,7 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
                         return;
                     }
 
-                    const spokenText = await transcribeAudioFile(oggFilePath);
+                    const spokenText = await transcribeAudioFile(oggFilePath, textChannelId);
                     console.log('Transcribed speech:', spokenText);
 
                     const prompt = extractPromptIfTriggered(spokenText, textChannelId);
