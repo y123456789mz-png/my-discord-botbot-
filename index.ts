@@ -46,15 +46,15 @@ const STT_MODEL_ID = 'whisper-large-v3-turbo';
 const MAX_HISTORY_MESSAGES = 9;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
-// --- إعدادات الترقية وتقليل الحساسية ---
-const MIN_AUDIO_BYTES = 11000; // يتجاهل التنفس والأصوات الخفيفة جداً
-const SILENCE_DURATION_MS = 1400;
-const WAKE_WORD = 'جوسر'; // غيّرها لأي كلمة تناديه بها، أو خلّها '' لإلغاء النداء
+// --- إعدادات الوضع الذكي والمتوازن للصوت ---
+const MIN_AUDIO_BYTES = 3800; // يلتقط الكلام الطبيعي ويصفّي الهمسات الخفيفة جداً
+const SILENCE_DURATION_MS = 1700; // مهلة كافية بين الكلمات دون تقطيع الجملة
+const WAKE_WORD = 'جوسر'; // ينادَى بـ "جوسر ..." ليرد بذكاء دون إزعاج
 
 const SYSTEM_PROMPT =
-    'أنت مساعد ذكاء اصطناعي دقيق ومباشر في روم صوتي ديسكورد. ' +
-    'أجب بجملة أو جملتين قصيرتين وواضحتين دون حشو أو مقدمات طويلة. ' +
-    'إذا سُئلت عن شخصية أو معلومة عامة فأجب بدقة واختصار. ' +
+    'أنت مساعد ذكاء اصطناعي ذكي، دقيق، ومباشر في روم صوتي ديسكورد. ' +
+    'أجب بإجابات واضحة ومفيدة ومختصرة تناسب الاستماع الصوتي دون حشو أو مقدمات طويلة. ' +
+    'إذا سُئلت عن شخصية أو معلومة أو مساعدة فأجب بدقة وثقة. ' +
     'رد بنفس لغة سؤال المستخدم، وإذا كان الكلام كلمة عربية مكتوبة بحروف لاتينية مثل Marhaban فتعامل معها كتحية عربية ورد بالعربية.';
 
 // --- 1. بوابة HTTP لـ Render ---
@@ -119,8 +119,8 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
     const stream = await groq.chat.completions.create({
         model: MODEL_ID,
         messages,
-        temperature: 0.7,
-        max_completion_tokens: 700,
+        temperature: 0.6,
+        max_completion_tokens: 750,
         top_p: 1,
         reasoning_effort: 'medium',
         stream: true,
@@ -141,14 +141,14 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
     return reply;
 }
 
-// --- 3. تحويل الصوت إلى نص عبر Whisper على Groq ---
+// --- 3. تحويل الصوت إلى نص وتنظيفه عبر Whisper على Groq ---
 async function transcribeAudioFile(filePath: string): Promise<string> {
     const transcription = await groq.audio.transcriptions.create({
         file: createReadStream(filePath),
         model: STT_MODEL_ID,
         language: 'ar',
         temperature: 0.0,
-        prompt: 'محادثة صوتية عربية طبيعية، أسئلة عامة، تحيات، وأسماء عربية.'
+        prompt: 'محادثة صوتية عربية واضحة، أسئلة مباشرة، معلومات عامة، وتحيات.'
     });
     return (transcription?.text || '').trim();
 }
@@ -169,28 +169,35 @@ function isLikelyHallucination(text: string): boolean {
     return suspiciousPhrases.some((phrase) => lower.includes(phrase));
 }
 
+function cleanTrailingNoiseWords(text: string): string {
+    return text
+        .replace(/\s+(?:يعد|هم|ام|اه|ايه)\s*[.،!؟]*$/u, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
 function extractPromptIfTriggered(spokenText: string): string | null {
-    const normalized = spokenText.replace(/\s+/g, ' ').trim();
-    if (normalized.length < 3) return null;
+    const cleanedNoise = cleanTrailingNoiseWords(spokenText);
+    if (cleanedNoise.length < 3) return null;
 
-    if (!/[\u0600-\u06FFa-zA-Z]/.test(normalized)) return null;
-
-    if (!WAKE_WORD) {
-        if (isLikelyHallucination(normalized)) {
-            console.log('Filtered likely Whisper hallucination:', normalized);
-            return null;
-        }
-        return normalized;
-    }
-
-    const wakeRegex = new RegExp(`^(?:يا\\s+)?${WAKE_WORD}[\\s،,.:!-]*`, 'i');
-    if (!wakeRegex.test(normalized)) {
+    if (!/[\u0600-\u06FFa-zA-Z]/.test(cleanedNoise)) return null;
+    if (isLikelyHallucination(cleanedNoise)) {
+        console.log('Filtered likely Whisper hallucination:', cleanedNoise);
         return null;
     }
 
-    const afterWake = normalized.replace(wakeRegex, '').trim();
+    if (!WAKE_WORD) {
+        return cleanedNoise;
+    }
+
+    const wakeRegex = new RegExp(`^(?:يا\\s+)?${WAKE_WORD}[\\s،,.:!-]*`, 'i');
+    if (!wakeRegex.test(cleanedNoise)) {
+        return null;
+    }
+
+    const afterWake = cleanTrailingNoiseWords(cleanedNoise.replace(wakeRegex, '').trim());
     if (!afterWake) {
-        return 'أهلاً';
+        return 'أهلاً، كيف أقدر أساعدك؟';
     }
 
     if (isLikelyHallucination(afterWake)) {
@@ -212,7 +219,7 @@ async function synthesizeSpeechFile(text: string): Promise<string | null> {
         .replace(/[^\u0600-\u06FFa-zA-Z0-9\s.,!?؟،]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim()
-        .slice(0, 600);
+        .slice(0, 650);
 
     if (!cleanText) return null;
 
