@@ -46,14 +46,15 @@ const STT_MODEL_ID = 'whisper-large-v3-turbo';
 const MAX_HISTORY_MESSAGES = 9;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
-// --- إعدادات وضع الطقطقة والوناسة ---
-const MIN_AUDIO_BYTES = 4500;
-const SILENCE_DURATION_MS = 1300;
-const WAKE_WORD = '';
+// --- إعدادات الترقية وتقليل الحساسية ---
+const MIN_AUDIO_BYTES = 11000; // يتجاهل التنفس والأصوات الخفيفة جداً
+const SILENCE_DURATION_MS = 1400;
+const WAKE_WORD = 'جوسر'; // غيّرها لأي كلمة تناديه بها، أو خلّها '' لإلغاء النداء
 
 const SYSTEM_PROMPT =
-    'أنت مساعد ذكاء اصطناعي خفيف الظل ومباشر في روم صوتي ديسكورد. ' +
-    'أجب بجملة أو جملتين قصيرتين ومباشرتين دون مقدمات طويلة أو رسميات مملة. ' +
+    'أنت مساعد ذكاء اصطناعي دقيق ومباشر في روم صوتي ديسكورد. ' +
+    'أجب بجملة أو جملتين قصيرتين وواضحتين دون حشو أو مقدمات طويلة. ' +
+    'إذا سُئلت عن شخصية أو معلومة عامة فأجب بدقة واختصار. ' +
     'رد بنفس لغة سؤال المستخدم، وإذا كان الكلام كلمة عربية مكتوبة بحروف لاتينية مثل Marhaban فتعامل معها كتحية عربية ورد بالعربية.';
 
 // --- 1. بوابة HTTP لـ Render ---
@@ -118,10 +119,10 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
     const stream = await groq.chat.completions.create({
         model: MODEL_ID,
         messages,
-        temperature: 1,
-        max_completion_tokens: 512,
+        temperature: 0.7,
+        max_completion_tokens: 700,
         top_p: 1,
-        reasoning_effort: 'low',
+        reasoning_effort: 'medium',
         stream: true,
         stop: null
     });
@@ -146,18 +147,39 @@ async function transcribeAudioFile(filePath: string): Promise<string> {
         file: createReadStream(filePath),
         model: STT_MODEL_ID,
         language: 'ar',
-        temperature: 0.0
+        temperature: 0.0,
+        prompt: 'محادثة صوتية عربية طبيعية، أسئلة عامة، تحيات، وأسماء عربية.'
     });
     return (transcription?.text || '').trim();
 }
 
+function isLikelyHallucination(text: string): boolean {
+    const lower = text.toLowerCase();
+    const suspiciousPhrases = [
+        'نانسي',
+        'قنقر',
+        'تقانقور',
+        'ترجمة',
+        'اشترك في القناة',
+        'لا تنس الاشتراك',
+        'شكرا للمشاهدة',
+        'subtitle',
+        'subtitles'
+    ];
+    return suspiciousPhrases.some((phrase) => lower.includes(phrase));
+}
+
 function extractPromptIfTriggered(spokenText: string): string | null {
     const normalized = spokenText.replace(/\s+/g, ' ').trim();
-    if (normalized.length < 2) return null;
+    if (normalized.length < 3) return null;
 
     if (!/[\u0600-\u06FFa-zA-Z]/.test(normalized)) return null;
 
     if (!WAKE_WORD) {
+        if (isLikelyHallucination(normalized)) {
+            console.log('Filtered likely Whisper hallucination:', normalized);
+            return null;
+        }
         return normalized;
     }
 
@@ -167,7 +189,16 @@ function extractPromptIfTriggered(spokenText: string): string | null {
     }
 
     const afterWake = normalized.replace(wakeRegex, '').trim();
-    return afterWake.length > 0 ? afterWake : 'أهلاً';
+    if (!afterWake) {
+        return 'أهلاً';
+    }
+
+    if (isLikelyHallucination(afterWake)) {
+        console.log('Filtered likely Whisper hallucination after wake word:', afterWake);
+        return null;
+    }
+
+    return afterWake;
 }
 
 // --- 4. تحويل النص إلى صوت مجاني عبر Edge TTS وتشغيله ---
