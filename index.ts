@@ -41,7 +41,7 @@ process.on('uncaughtException', (err) => {
     console.error('Uncaught Exception:', err);
 });
 
-const MODEL_ID = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+const MODEL_ID = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 const STT_MODEL_ID = 'whisper-large-v3-turbo';
 const MAX_HISTORY_MESSAGES = 8;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
@@ -122,8 +122,9 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
         model: MODEL_ID,
         messages,
         temperature: 0.8,
-        max_tokens: 180,
+        max_completion_tokens: 220,
         top_p: 1,
+        reasoning_effort: 'low',
         stream: false
     });
 
