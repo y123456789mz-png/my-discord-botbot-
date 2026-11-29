@@ -41,22 +41,23 @@ process.on('uncaughtException', (err) => {
     console.error('Uncaught Exception:', err);
 });
 
-const MODEL_ID = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
+const MODEL_ID = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
 const STT_MODEL_ID = 'whisper-large-v3-turbo';
-const MAX_HISTORY_MESSAGES = 9;
+const MAX_HISTORY_MESSAGES = 8;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
 // --- إعدادات الصوت وكلمات النداء ---
 const MIN_AUDIO_BYTES = 2600;
-const SILENCE_DURATION_MS = 1400;
+const SILENCE_DURATION_MS = 1200;
 const WAKE_WORDS = ['جوسر', 'صديق'];
 
 const ARABIC_VOICE = 'ar-SA-HamedNeural';
 const ARABIC_LANG = 'ar-SA';
 
 const SYSTEM_PROMPT =
-    'أنت مساعد ذكاء اصطناعي ذكي، دقيق، ومباشر في روم صوتي ديسكورد. ' +
-    'أجب دائماً باللغة العربية فقط بوضوح واختصار ودون حشو أو مقدمات طويلة.';
+    'أنت رفيق سوالف سريع وخفيف الظل في روم صوتي ديسكورد. ' +
+    'تحدث بالعربية الطبيعية بدون أن تقول أبداً إنك ذكاء اصطناعي أو برنامج أو لا تأكل ولا تشرب. ' +
+    'تفاعل مع السوالف والأسئلة الخفيفة بواقعية وطرافة خفيفة وبجملة أو جملتين قصيرتين جداً وسريعة.';
 
 // --- 1. بوابة HTTP لـ Render ---
 const port = Number(process.env.PORT || 3000);
@@ -117,25 +118,18 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
         { role: 'user', content: cleanPrompt }
     ];
 
-    const stream = await groq.chat.completions.create({
+    const completion = await groq.chat.completions.create({
         model: MODEL_ID,
         messages,
-        temperature: 0.6,
-        max_completion_tokens: 750,
+        temperature: 0.8,
+        max_tokens: 180,
         top_p: 1,
-        reasoning_effort: 'medium',
-        stream: true,
-        stop: null
+        stream: false
     });
 
-    let fullReply = '';
-    for await (const chunk of stream) {
-        fullReply += chunk.choices?.[0]?.delta?.content || '';
-    }
-
-    const reply = fullReply.trim();
+    const reply = (completion.choices?.[0]?.message?.content || '').trim();
     if (!reply) {
-        return 'لم يتم استلام نص من النموذج.';
+        return 'تمام، وش بعد؟';
     }
 
     saveToMemory(channelId, cleanPrompt, reply);
@@ -186,7 +180,6 @@ function extractPromptIfTriggered(spokenText: string): string | null {
         return null;
     }
 
-    // تجاهل النصوص غير العربية العشوائية
     if (!/[\u0600-\u06FF]/.test(rawText)) {
         return null;
     }
@@ -203,7 +196,7 @@ function extractPromptIfTriggered(spokenText: string): string | null {
     }
 
     const afterWake = rawText.replace(wakePattern, '').trim();
-    return afterWake || 'أهلاً';
+    return afterWake || 'هلا، سم؟';
 }
 
 // --- 4. تحويل النص إلى صوت عربي عبر Edge TTS وتشغيله ---
@@ -212,7 +205,7 @@ async function synthesizeSpeechFile(text: string): Promise<string | null> {
         .replace(/[*_`#>-]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim()
-        .slice(0, 650);
+        .slice(0, 450);
 
     if (!cleanText) return null;
 
