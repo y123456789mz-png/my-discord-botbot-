@@ -46,16 +46,177 @@ const STT_MODEL_ID = 'whisper-large-v3-turbo';
 const MAX_HISTORY_MESSAGES = 9;
 const AUDIO_FILE = join(process.cwd(), 'hey.mp3');
 
-// --- إعدادات الوضع الذكي والمتوازن للصوت ---
-const MIN_AUDIO_BYTES = 3800; // يلتقط الكلام الطبيعي ويصفّي الهمسات الخفيفة جداً
-const SILENCE_DURATION_MS = 1700; // مهلة كافية بين الكلمات دون تقطيع الجملة
-const WAKE_WORD = 'جوسر'; // ينادَى بـ "جوسر ..." ليرد بذكاء دون إزعاج
+// --- إعدادات الصوت بدون كلمة نداء ---
+const MIN_AUDIO_BYTES = 3800;
+const SILENCE_DURATION_MS = 1700;
+const WAKE_WORD = '';
 
-const SYSTEM_PROMPT =
-    'أنت مساعد ذكاء اصطناعي ذكي، دقيق، ومباشر في روم صوتي ديسكورد. ' +
-    'أجب بإجابات واضحة ومفيدة ومختصرة تناسب الاستماع الصوتي دون حشو أو مقدمات طويلة. ' +
-    'إذا سُئلت عن شخصية أو معلومة أو مساعدة فأجب بدقة وثقة. ' +
-    'رد بنفس لغة سؤال المستخدم، وإذا كان الكلام كلمة عربية مكتوبة بحروف لاتينية مثل Marhaban فتعامل معها كتحية عربية ورد بالعربية.';
+interface VoiceLanguageConfig {
+    label: string;
+    sttLang: string;
+    ttsVoice: string;
+    ttsLang: string;
+    systemInstruction: string;
+    ackReply: string;
+}
+
+const SUPPORTED_LANGUAGES: Record<string, VoiceLanguageConfig> = {
+    ar: {
+        label: 'العربية',
+        sttLang: 'ar',
+        ttsVoice: 'ar-SA-HamedNeural',
+        ttsLang: 'ar-SA',
+        systemInstruction: 'أجب دائماً باللغة العربية بوضوح واختصار ودون حشو.',
+        ackReply: 'تم التحويل إلى اللغة العربية.'
+    },
+    en: {
+        label: 'الإنجليزية',
+        sttLang: 'en',
+        ttsVoice: 'en-US-GuyNeural',
+        ttsLang: 'en-US',
+        systemInstruction: 'Always reply in clear, concise English suitable for voice chat.',
+        ackReply: 'Switched to English.'
+    },
+    fr: {
+        label: 'الفرنسية',
+        sttLang: 'fr',
+        ttsVoice: 'fr-FR-HenriNeural',
+        ttsLang: 'fr-FR',
+        systemInstruction: 'Réponds toujours en français clair et concis pour le chat vocal.',
+        ackReply: 'Passage au français.'
+    },
+    es: {
+        label: 'الإسبانية',
+        sttLang: 'es',
+        ttsVoice: 'es-ES-AlvaroNeural',
+        ttsLang: 'es-ES',
+        systemInstruction: 'Responde siempre en español claro y breve para chat de voz.',
+        ackReply: 'Cambiado a español.'
+    },
+    de: {
+        label: 'الألمانية',
+        sttLang: 'de',
+        ttsVoice: 'de-DE-ConradNeural',
+        ttsLang: 'de-DE',
+        systemInstruction: 'Antworte immer klar und kurz auf Deutsch für den Sprachchat.',
+        ackReply: 'Auf Deutsch umgestellt.'
+    },
+    tr: {
+        label: 'التركية',
+        sttLang: 'tr',
+        ttsVoice: 'tr-TR-AhmetNeural',
+        ttsLang: 'tr-TR',
+        systemInstruction: 'Sesli sohbet için her zaman açık ve kısa Türkçe yanıt ver.',
+        ackReply: 'Türkçeye geçildi.'
+    },
+    ja: {
+        label: 'اليابانية',
+        sttLang: 'ja',
+        ttsVoice: 'ja-JP-KeitaNeural',
+        ttsLang: 'ja-JP',
+        systemInstruction: 'ボイスチャット向けに常に簡潔で分かりやすい日本語で答えてください。',
+        ackReply: '日本語に切り替えました。'
+    },
+    ko: {
+        label: 'الكورية',
+        sttLang: 'ko',
+        ttsVoice: 'ko-KR-InJoonNeural',
+        ttsLang: 'ko-KR',
+        systemInstruction: '음성 채팅에 맞게 항상 간결하고 명확한 한국어로 답하세요.',
+        ackReply: '한국어로 전환했습니다.'
+    },
+    ru: {
+        label: 'الروسية',
+        sttLang: 'ru',
+        ttsVoice: 'ru-RU-DmitryNeural',
+        ttsLang: 'ru-RU',
+        systemInstruction: 'Всегда отвечай кратко и понятно на русском языке для голосового чата.',
+        ackReply: 'Переключено на русский язык.'
+    },
+    it: {
+        label: 'الإيطالية',
+        sttLang: 'it',
+        ttsVoice: 'it-IT-DiegoNeural',
+        ttsLang: 'it-IT',
+        systemInstruction: 'Rispondi sempre in italiano chiaro e breve per la chat vocale.',
+        ackReply: 'Passato all’italiano.'
+    },
+    pt: {
+        label: 'البرتغالية',
+        sttLang: 'pt',
+        ttsVoice: 'pt-BR-AntonioNeural',
+        ttsLang: 'pt-BR',
+        systemInstruction: 'Responda sempre em português claro e conciso para chat de voz.',
+        ackReply: 'Alterado para português.'
+    },
+    hi: {
+        label: 'الهندية',
+        sttLang: 'hi',
+        ttsVoice: 'hi-IN-MadhurNeural',
+        ttsLang: 'hi-IN',
+        systemInstruction: 'वॉइस चैट के लिए हमेशा स्पष्ट और संक्षिप्त हिंदी में उत्तर दें।',
+        ackReply: 'हिंदी में बदल दिया गया है।'
+    },
+    ur: {
+        label: 'الأردية',
+        sttLang: 'ur',
+        ttsVoice: 'ur-PK-AsadNeural',
+        ttsLang: 'ur-PK',
+        systemInstruction: 'وائس چیٹ کے لیے ہمیشہ واضح اور مختصر اردو میں جواب دیں۔',
+        ackReply: 'اردو میں تبدیل کر دیا گیا ہے۔'
+    }
+};
+
+const channelLanguageCodes = new Map<string, string>();
+
+function getChannelLanguage(channelId: string): VoiceLanguageConfig {
+    const code = channelLanguageCodes.get(channelId) || 'ar';
+    return SUPPORTED_LANGUAGES[code] || SUPPORTED_LANGUAGES.ar;
+}
+
+function detectLanguageSwitchRequest(text: string): string | null {
+    const normalized = text.replace(/\s+/g, ' ').trim().toLowerCase();
+
+    const switchTriggerRegex =
+        /(?:تحويل|حول|غير|تغيير|بدل|تكلم|تحدث|احك|قل|رد|switch|change)\s*(?:الى|إلى|لـ|للـ|لغة|اللغة|باللغة|to|in)?/i;
+
+    const languageMatchers: Array<{ code: string; patterns: RegExp[] }> = [
+        { code: 'en', patterns: [/انجليز/i, /انقليز/i, /إنجليز/i, /english/i] },
+        { code: 'ar', patterns: [/عرب/i, /arabic/i] },
+        { code: 'fr', patterns: [/فرنس/i, /french/i] },
+        { code: 'es', patterns: [/اسبان/i, /إسبان/i, /spanish/i] },
+        { code: 'de', patterns: [/المان/i, /ألمان/i, /german/i] },
+        { code: 'tr', patterns: [/ترك/i, /turkish/i] },
+        { code: 'ja', patterns: [/يابان/i, /japanese/i] },
+        { code: 'ko', patterns: [/كور/i, /korean/i] },
+        { code: 'ru', patterns: [/روس/i, /russian/i] },
+        { code: 'it', patterns: [/ايطال/i, /إيطال/i, /italian/i] },
+        { code: 'pt', patterns: [/برتغال/i, /portuguese/i] },
+        { code: 'hi', patterns: [/هند/i, /hindi/i] },
+        { code: 'ur', patterns: [/ارد/i, /أرد/i, /urdu/i] }
+    ];
+
+    // يطابق إذا كان هناك طلب تحويل صريح أو جملة قصيرة تحدد اللغة المطلوبة
+    const hasSwitchIntent = switchTriggerRegex.test(normalized) || normalized.length <= 45;
+    if (!hasSwitchIntent) return null;
+
+    for (const entry of languageMatchers) {
+        if (entry.patterns.some((re) => re.test(normalized))) {
+            return entry.code;
+        }
+    }
+
+    return null;
+}
+
+function buildSystemPrompt(channelId: string): string {
+    const langCfg = getChannelLanguage(channelId);
+    return (
+        'أنت مساعد ذكاء اصطناعي ذكي، دقيق، ومباشر في روم صوتي ديسكورد. ' +
+        'أجب بإجابات واضحة ومفيدة ومختصرة تناسب الاستماع الصوتي دون حشو أو مقدمات طويلة. ' +
+        langCfg.systemInstruction
+    );
+}
 
 // --- 1. بوابة HTTP لـ Render ---
 const port = Number(process.env.PORT || 3000);
@@ -109,9 +270,17 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
         return 'يرجى كتابة نص السؤال.';
     }
 
+    const requestedLangCode = detectLanguageSwitchRequest(cleanPrompt);
+    if (requestedLangCode && SUPPORTED_LANGUAGES[requestedLangCode]) {
+        channelLanguageCodes.set(channelId, requestedLangCode);
+        const switchedLang = SUPPORTED_LANGUAGES[requestedLangCode];
+        saveToMemory(channelId, cleanPrompt, switchedLang.ackReply);
+        return switchedLang.ackReply;
+    }
+
     const history = getChannelMemory(channelId);
     const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: buildSystemPrompt(channelId) },
         ...history,
         { role: 'user', content: cleanPrompt }
     ];
@@ -142,13 +311,14 @@ async function askAI(prompt: string, channelId: string): Promise<string> {
 }
 
 // --- 3. تحويل الصوت إلى نص وتنظيفه عبر Whisper على Groq ---
-async function transcribeAudioFile(filePath: string): Promise<string> {
+async function transcribeAudioFile(filePath: string, channelId: string): Promise<string> {
+    const langCfg = getChannelLanguage(channelId);
     const transcription = await groq.audio.transcriptions.create({
         file: createReadStream(filePath),
         model: STT_MODEL_ID,
-        language: 'ar',
+        language: langCfg.sttLang,
         temperature: 0.0,
-        prompt: 'محادثة صوتية عربية واضحة، أسئلة مباشرة، معلومات عامة، وتحيات.'
+        prompt: 'محادثة صوتية واضحة، أسئلة مباشرة، معلومات عامة، وطلبات تغيير اللغة.'
     });
     return (transcription?.text || '').trim();
 }
@@ -180,7 +350,10 @@ function extractPromptIfTriggered(spokenText: string): string | null {
     const cleanedNoise = cleanTrailingNoiseWords(spokenText);
     if (cleanedNoise.length < 3) return null;
 
-    if (!/[\u0600-\u06FFa-zA-Z]/.test(cleanedNoise)) return null;
+    if (!/[\u0600-\u06FFa-zA-Z\u3040-\u30ff\u4e00-\u9faf\uac00-\ud7af\u0400-\u04ff\u0900-\u097f\u0600-\u06ff]/.test(cleanedNoise)) {
+        return null;
+    }
+
     if (isLikelyHallucination(cleanedNoise)) {
         console.log('Filtered likely Whisper hallucination:', cleanedNoise);
         return null;
@@ -208,24 +381,24 @@ function extractPromptIfTriggered(spokenText: string): string | null {
     return afterWake;
 }
 
-// --- 4. تحويل النص إلى صوت مجاني عبر Edge TTS وتشغيله ---
+// --- 4. تحويل النص إلى صوت عبر Edge TTS حسب لغة القناة وتشغيله ---
 function detectArabic(text: string): boolean {
     return /[\u0600-\u06FF]/.test(text);
 }
 
-async function synthesizeSpeechFile(text: string): Promise<string | null> {
+async function synthesizeSpeechFile(text: string, channelId: string): Promise<string | null> {
     const cleanText = text
         .replace(/[*_`#>-]/g, ' ')
-        .replace(/[^\u0600-\u06FFa-zA-Z0-9\s.,!?؟،]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 650);
 
     if (!cleanText) return null;
 
-    const isArabic = detectArabic(cleanText);
-    const voice = isArabic ? 'ar-SA-HamedNeural' : 'en-US-GuyNeural';
-    const lang = isArabic ? 'ar-SA' : 'en-US';
+    const langCfg = getChannelLanguage(channelId);
+    const useArabicFallback = langCfg.sttLang === 'ar' || detectArabic(cleanText);
+    const voice = useArabicFallback && langCfg.sttLang === 'ar' ? 'ar-SA-HamedNeural' : langCfg.ttsVoice;
+    const lang = useArabicFallback && langCfg.sttLang === 'ar' ? 'ar-SA' : langCfg.ttsLang;
     const outPath = join(tmpdir(), `tts-${Date.now()}-${Math.random().toString(36).slice(2)}.mp3`);
 
     try {
@@ -287,14 +460,14 @@ function playAudioFile(connection: VoiceConnection, filePath: string, deleteAfte
     }
 }
 
-async function speakInVoiceChannel(guildId: string, text: string): Promise<boolean> {
+async function speakInVoiceChannel(guildId: string, text: string, channelId: string): Promise<boolean> {
     const connection = getVoiceConnection(guildId);
     if (!connection) {
         console.warn('لا يوجد اتصال صوتي نشط للسيرفر:', guildId);
         return false;
     }
 
-    const ttsFile = await synthesizeSpeechFile(text);
+    const ttsFile = await synthesizeSpeechFile(text, channelId);
     if (!ttsFile) {
         console.warn('فشل توليد ملف TTS للنص:', text.slice(0, 80));
         return false;
@@ -496,7 +669,7 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
                         return;
                     }
 
-                    const spokenText = await transcribeAudioFile(oggFilePath);
+                    const spokenText = await transcribeAudioFile(oggFilePath, textChannelId);
                     console.log('Transcribed speech:', spokenText);
 
                     const prompt = extractPromptIfTriggered(spokenText);
@@ -505,7 +678,7 @@ function attachVoiceListener(connection: VoiceConnection, textChannelId: string)
                     }
 
                     const aiReply = await askAI(prompt, textChannelId);
-                    await speakInVoiceChannel(connection.joinConfig.guildId, aiReply);
+                    await speakInVoiceChannel(connection.joinConfig.guildId, aiReply, textChannelId);
                 } catch (err: any) {
                     console.error('Voice conversation pipeline error:', err?.message || err);
                 } finally {
@@ -651,7 +824,7 @@ client.on('messageCreate', async (message) => {
     try {
         const answer = await askAI(prompt, message.channel.id);
         await message.reply(answer);
-        await speakInVoiceChannel(message.guildId || '', answer);
+        await speakInVoiceChannel(message.guildId || '', answer, message.channel.id);
     } catch (err: any) {
         console.error('Groq error:', err);
         await message.reply(`خطأ في الاتصال بالخدمة: ${err?.message || err}`);
